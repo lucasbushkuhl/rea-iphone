@@ -1123,7 +1123,7 @@ function sewChains(plan, chains, scan, kind, tag = kind) {
 function sewChains_(plan, chains, scan, kind) {
   const o = plan.o, cell = plan.cell;
   const L = (kind === "underlay" ? o.underlayStitch : o.fillStitch) / cell;
-  const minGap = 0.8 / cell, minRun = 0.5 / cell, minSatin = o.satinMinWidth / cell;
+  const minGap = 0.8 / cell, minRun = 0.5 / cell, minSatin = plan.minSatin ?? o.satinMinWidth / cell;
   for (const chain of chains) {
     const segs = kind === "fill" ? chain.filter((s) => Math.abs(s.ub - s.ua) >= minRun) : chain;
     if (!segs.length) continue;
@@ -1627,7 +1627,13 @@ export function digitize(image, options = {}) {
   }
 
   const pcPx = o.pullComp / cell;
-  const extend = (rows) => { for (const runs of rows) for (const r of runs) { r.u0 -= pcPx; r.u1 += pcPx; } return rows; };
+  const extend = (rows, pc = pcPx) => { for (const runs of rows) for (const r of runs) { r.u0 -= pc; r.u1 += pc; } return rows; };
+  // Narrow satin (small lettering) pulls in less than a wide column, and
+  // every 0.1 mm it grows closes counters and joins letters, so pull
+  // compensation and the minimum width scale down with the stroke width
+  // (full at 3 mm, about a third at 1.4 mm and below).
+  const pcFor = (wMM) => (o.pullComp * Math.min(1, Math.max(0.35, (wMM - 0.6) / 2.4))) / cell;
+  const minFor = (wMM) => Math.min(o.satinMinWidth, Math.max(0.6, 0.7 * wMM)) / cell;
   // 5. Stitch type per shape: run (line art), satin (strokes up to the
   //    satin width) or tatami fill.
   for (const c of comps) {
@@ -1774,7 +1780,7 @@ export function digitize(image, options = {}) {
   const pxCost = (x, y) => {
     if (x < 0 || y < 0 || x >= gw || y >= gh) return Infinity;
     const i = y * gw + x, l = laid[i];
-    if (l === plan.layLabel) return 2; // this thread's finished stitching
+    if (l === plan.layLabel) return ownCost; // this thread's finished stitching: a run on top shows
     if (plan.ownArea?.(x, y)) return 1; // the object being sewn will cover it
     const r = ids[i];
     if (r < 0 || comps[r].type === "run") return Infinity;
@@ -1798,7 +1804,31 @@ export function digitize(image, options = {}) {
   // branchMax can reach (the ellipse around both ends), then shortcut to the
   // turning points a straight hidden line can't skip.
   const RG = Math.max(1, Math.round(0.3 / cell));
+  // A run over this thread's finished stitching shows as a line on top of
+  // it, so routes avoid it; only when there is no other way does a route
+  // cross it, and then for at most ownMax mm: a short run over same-colour
+  // satin is far less trouble than a trim (a jump thread to cut by hand on
+  // machines without a trimmer), so only longer crossings become trims.
+  let ownCost = Infinity;
+  const ownMax = 5 / cell;
+  const overOwn = (pts) => {
+    let n = 0;
+    for (let k = 1; k < pts.length; k++) {
+      const [p, q] = [pts[k - 1], pts[k]], L = Math.hypot(q[0] - p[0], q[1] - p[1]), m = Math.max(1, Math.ceil(L / 0.5));
+      for (let i = 0; i < m; i++) { const x = Math.floor(p[0] + ((q[0] - p[0]) * (i + 0.5)) / m), y = Math.floor(p[1] + ((q[1] - p[1]) * (i + 0.5)) / m); if (x >= 0 && y >= 0 && x < gw && y < gh && laid[y * gw + x] === plan.layLabel) n += L / m; }
+    }
+    return n;
+  };
   plan.route = (a, b) => {
+    ownCost = Infinity;
+    const strict = route_(a, b);
+    if (strict) return strict;
+    ownCost = 2;
+    const loose = route_(a, b);
+    ownCost = Infinity;
+    return loose && overOwn(loose.map((q) => [q[0] / cell, q[1] / cell])) <= ownMax ? loose : null;
+  };
+  const route_ = (a, b) => {
     const A = [a[0] / cell, a[1] / cell], B = [b[0] / cell, b[1] / cell];
     const d = Math.hypot(B[0] - A[0], B[1] - A[1]), maxLen = o.branchMax / cell;
     if (d > maxLen) return null;
@@ -2090,11 +2120,11 @@ export function digitize(image, options = {}) {
     const spPx = (o.satinSpacing * narrow) / 2 / cell;
     for (const P of paths) P.strokes = columnStrokes(P, g.nodes, c, ids_, dist_, gw, spPx);
     const zig = underlay && widthMM >= 1.6, center = underlay && widthMM >= 1.2 && !zig;
-    const minPx = o.satinMinWidth / cell, maxPx = o.satinMaxStitch / cell, shortPx = (o.satinSpacing * 0.45) / cell;
+    const minPx = minFor(widthMM), maxPx = o.satinMaxStitch / cell, shortPx = (o.satinSpacing * 0.45) / cell, pc = pcFor(widthMM);
     // Needle point on one side of a stroke: pull compensation and minimum width.
     const needle = (st, sideA) => {
       const [a, b] = sideA ? [st.A, st.B] : [st.B, st.A];
-      const dx = a[0] - b[0], dy = a[1] - b[1], L = Math.hypot(dx, dy) || 1, ext = pcPx + Math.max(0, (minPx - L) / 2);
+      const dx = a[0] - b[0], dy = a[1] - b[1], L = Math.hypot(dx, dy) || 1, ext = pc + Math.max(0, (minPx - L) / 2);
       return [a[0] + (dx / L) * ext, a[1] + (dy / L) * ext];
     };
     let side = null, back1 = null, back2 = null;
@@ -2196,7 +2226,13 @@ export function digitize(image, options = {}) {
         for (let j = i + 1; j < Math.min(S.length, i + 6); j++) if (cross(S[i], S[j])) { bad++; break; }
       }
     }
-    return n > 0 && bad / n > 0.03;
+    // Small lettering turns tightly for its width, so neighbouring strokes
+    // cross on the inside of curves; the column sewing fans those (short
+    // stitches, skipped holes), which reads far cleaner than sections at
+    // one angle each (those close counters and break a letter's curve into
+    // blocks). Wider shapes that fold are sewn as sections.
+    const limit = col.widthMM <= 2.5 ? 0.3 : col.widthMM >= 4 ? 0.03 : 0.3 - (0.27 * (col.widthMM - 2.5)) / 1.5;
+    return n > 0 && bad / n > limit;
   }
 
   function sewSatinShape(c, ids_, dist_, underlay) {
@@ -2230,34 +2266,38 @@ export function digitize(image, options = {}) {
     // are, so their spacing opens up a little (up to +30% at 1 mm).
     const narrow = c.widthMM < 2 ? 1 + 0.3 * Math.min(1, 2 - c.widthMM) : 1;
     const sp = (o.satinSpacing * narrow) / 2 / cell;
-    const nearest = () => {
-      const p = penPx();
-      let k = -1, kd = Infinity;
-      for (const s of left) { const b = secBox[s]; const d = Math.hypot(Math.max(b.x0 - p[0], 0, p[0] - b.x1), Math.max(b.y0 - p[1], 0, p[1] - b.y1)); if (d < kd) { kd = d; k = s; } }
-      left.delete(k);
-      return k;
-    };
     plan.holes = new Map();
     const top = (k) => {
       const sc = scanRows(inSec(k), secBox[k], S.angles[k], sp);
-      extend(sc.rows);
-      plan.laying = true;
+      extend(sc.rows, pcFor(c.widthMM));
+      plan.laying = true; plan.minSatin = minFor(c.widthMM);
       sewChains(plan, chainRuns(sc.rows, penPx(), sc.toXY, 3 * sp + 0.8 / cell), sc, "satin");
-      plan.laying = false;
+      plan.laying = false; plan.minSatin = null;
     };
-    if (underlay && c.widthMM >= 1.6) {
-      // Zigzag underlay runs out section by section, and the satin comes
-      // back over it in reverse order, so each section starts where the last
-      // one ended (no travel back over finished satin).
-      const order = [];
-      while (left.size) {
-        const k = nearest();
-        order.push(k);
-        const usc = scanRows(inSec(k, 0.45 / cell), secBox[k], S.angles[k], 1 / cell);
-        sewChains(plan, chainRuns(usc.rows, penPx(), usc.toXY, 4 / cell), usc, "satin", "underlay");
+    // Sections in the order a digitizer sews a letter: from the section
+    // nearest the needle, out along each branch (underlay going out) and
+    // satin coming back, so every move runs under stitching still to come
+    // and nothing travels over finished satin or needs a trim.
+    const adj = Array.from({ length: S.count }, () => new Map());
+    for (let y = 0; y < S.bh; y++) for (let x = 0; x < S.bw; x++) {
+      const k = S.map[y * S.bw + x]; if (k < 0) continue;
+      for (const j of [x + 1 < S.bw ? S.map[y * S.bw + x + 1] : -1, y + 1 < S.bh ? S.map[(y + 1) * S.bw + x] : -1]) if (j >= 0 && j !== k) { adj[k].set(j, (adj[k].get(j) ?? 0) + 1); adj[j].set(k, (adj[j].get(k) ?? 0) + 1); }
+    }
+    const zigUnder = underlay && c.widthMM >= 1.6;
+    const under = (k) => { const usc = scanRows(inSec(k, 0.45 / cell), secBox[k], S.angles[k], 1 / cell); sewChains(plan, chainRuns(usc.rows, penPx(), usc.toXY, 4 / cell), usc, "satin", "underlay"); };
+    const boxDist = (k) => { const p = penPx(), b = secBox[k]; return Math.hypot(Math.max(b.x0 - p[0], 0, p[0] - b.x1), Math.max(b.y0 - p[1], 0, p[1] - b.y1)); };
+    const visit = (k) => {
+      left.delete(k);
+      if (zigUnder) under(k);
+      for (;;) {
+        let nb = -1, nd = Infinity;
+        for (const j of adj[k].keys()) if (left.has(j)) { const d = boxDist(j); if (d < nd) { nd = d; nb = j; } }
+        if (nb < 0) break;
+        visit(nb);
       }
-      for (const k of order.reverse()) top(k);
-    } else while (left.size) top(nearest());
+      top(k);
+    };
+    while (left.size) { let k = -1, kd = Infinity; for (const s of left) { const d = boxDist(s); if (d < kd) { kd = d; k = s; } } visit(k); }
     plan.holes = null;
   }
 

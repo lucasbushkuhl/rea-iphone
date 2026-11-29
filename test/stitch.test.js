@@ -160,6 +160,34 @@ test("travel stays hidden: none on top of finished stitching, satin rings sewn a
   assert.equal(design.ops[0].length, 4);
 });
 
+// Small lettering: an "e"-like glyph 4.4 mm across, strokes 0.9 mm wide,
+// with two counters. Pull compensation and the minimum width scale down on
+// narrow strokes and the curves sew as columns, so no stitch reaches deep
+// into a counter (sections at one angle each used to fill them in).
+test("small lettering: counters stay open", () => {
+  // The glyph plus a dot 10 mm away from its left edge, so the design is
+  // the 10 mm minimum and the glyph is sewn at its drawn size.
+  const S = 20, W = 12 * S, H = 6 * S, data = new Uint8ClampedArray(W * H * 4);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const mx = (x + 0.5) / S - 1, my = (y + 0.5) / S - 3, dx = mx - 2.2, r = Math.hypot(dx, my);
+    const ink = (r < 2.2 && r > 1.3) || (r <= 1.3 && Math.abs(my) < 0.45) || (mx > 8.5 && mx < 10 && Math.abs(my) < 0.75);
+    const o = (y * W + x) * 4; data[o] = data[o + 1] = data[o + 2] = ink ? 30 : 255; data[o + 3] = 255;
+  }
+  const d = digitize({ width: W, height: H, data }, { widthMM: 10 });
+  // Thread 0.35 mm wide along every stitch; how much of each counter (away
+  // from its very edge) it covers. Sewn in blocks with full pull
+  // compensation the counters were about 78% covered.
+  const depth = (x, y) => { const r = Math.hypot(x + 2.8, y); return Math.min(1.3 - r, Math.abs(y) - 0.45); };
+  const segs = [];
+  let prev = null;
+  for (const [cmd, x, y] of d.ops) { if (cmd === CMD.STITCH && prev) segs.push([...prev, x, y]); if (cmd === CMD.STITCH || cmd === CMD.JUMP) prev = [x, y]; }
+  const near = (px, py, [ax, ay, bx, by]) => { const vx = bx - ax, vy = by - ay, t = Math.max(0, Math.min(1, ((px - ax) * vx + (py - ay) * vy) / (vx * vx + vy * vy || 1))); return Math.hypot(px - ax - t * vx, py - ay - t * vy) < 0.175; };
+  let n = 0, covered = 0;
+  for (let y = -1.3; y <= 1.3; y += 0.04) for (let x = -4.1; x <= -1.5; x += 0.04) if (depth(x, y) > 0.1) { n++; if (segs.some((sg) => near(x, y, sg))) covered++; }
+  assert.ok(Math.abs(d.widthMM - 10) < 0.6, `design ${d.widthMM} mm wide`);
+  assert.ok(n > 1000 && covered / n < 0.6, `counters ${((100 * covered) / n).toFixed(0)}% covered`);
+});
+
 test("gradients: two threads interlock in the blend zone", () => {
   const W = 400, H = 200, data = new Uint8ClampedArray(W * H * 4);
   const A = [240, 200, 50], B = [200, 40, 40];
