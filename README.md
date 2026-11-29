@@ -188,7 +188,7 @@ machine stops so you can lay the twill), a 2.5 mm zigzag tack-down, a
 | Format | Machines | Notes |
 | --- | --- | --- |
 | DST | Tajima, Barudan, SWF, Ricoma, Happy, most commercial | Standard 512-byte header. Trims are written as N jumps in a row (default 3, adjustable). |
-| PES | Brother, Baby Lock | Version 1 with a PEC block: nearest Brother thread per color, trim flags, and a 48×38 thumbnail per color. |
+| PES | Brother, Baby Lock | Version 6 (real threads: exact RGB per color, as Embrilliance and PE-Design read them) with design blocks and a PEC block: nearest Brother thread per color for older machines, trim flags, and a 48×38 thumbnail per color. |
 | JEF | Janome | Smallest fitting hoop, nearest Janome thread per color. |
 | EXP | Melco, Bernina | Jump and color codes; trims as N jumps, like DST. |
 

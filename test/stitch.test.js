@@ -293,7 +293,7 @@ test("DST: record encoding covers every move from -121 to 121", () => {
 
 // ---------- PES / PEC ----------
 function readPES(buf) {
-  assert.equal(Buffer.from(buf.subarray(0, 8)).toString("latin1"), "#PES0001");
+  assert.equal(Buffer.from(buf.subarray(0, 8)).toString("latin1"), "#PES0060");
   const pec = buf[8] | (buf[9] << 8) | (buf[10] << 16) | (buf[11] << 24);
   assert.equal(Buffer.from(buf.subarray(pec, pec + 3)).toString("latin1"), "LA:");
   const nColors = buf[pec + 48] + 1;
@@ -318,14 +318,14 @@ function readPES(buf) {
   return { colors, changes, out, thumbAt: block + thumb, end: i, nColors };
 }
 
-test("PES: version 1 header, PEC palette, stitch block and thumbnails", () => {
+test("PES: version 6 header, PEC palette, stitch block and thumbnails", () => {
   const buf = writePES(design, { label: "TEST" });
   const r = readPES(buf);
   assert.equal(r.nColors, 3);
   assert.deepEqual(r.colors, design.colors.map((c) => nearestThread(c.rgb, PEC_THREADS).index));
   assert.equal(r.changes, 2);
   assert.equal(r.thumbAt, r.end, "thumbnail offset points just past the stitches");
-  assert.equal(buf.length, r.end + 228 * (r.nColors + 1), "one 48x38 thumbnail plus one per color");
+  assert.equal(buf.length, r.end + 228 * (r.nColors + 1) + 130 + 0x93 * r.nColors, "one 48x38 thumbnail plus one per color, then the v6 RGB addendum");
   assert.deepEqual(stitchesOf(r.out), stitchesOf(expected(design, false)));
   assert.ok(r.out.some((p) => p[3] & 0x20), "trims are flagged on jumps");
   assert.equal(nearestThread([0, 0, 0], PEC_THREADS).name, "Black");

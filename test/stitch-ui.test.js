@@ -229,7 +229,8 @@ test("ui: settings, validation, persistence, thread colors, downloads", { skip }
     const fileColors = () => page.evaluate(() => {
       const f = window.__threadmark.files(), p = f.pes.data, j = f.jef.data;
       const n = new DataView(j.buffer).getInt32(24, true);
-      return { pes: Array.from(p.slice(71, 71 + p[70] + 1)), jef: Array.from(new Int32Array(j.slice(0x74, 0x74 + 4 * n).buffer)) };
+      const o = p[8] | (p[9] << 8) | (p[10] << 16) | (p[11] << 24); // PEC offset (v6 header)
+      return { pes: Array.from(p.slice(o + 49, o + 49 + p[o + 48] + 1)), jef: Array.from(new Int32Array(j.slice(0x74, 0x74 + 4 * n).buffer)) };
     });
     const before = await fileColors();
     await page.locator("#threads input").first().evaluate((i) => { i.value = "#ff0000"; i.dispatchEvent(new Event("input", { bubbles: true })); });
@@ -262,7 +263,7 @@ test("ui: settings, validation, persistence, thread colors, downloads", { skip }
     const entries = unzip(readFileSync(await dz.path()));
     assert.deepEqual(Object.keys(entries).sort(), ["My_Flower.dst", "My_Flower.exp", "My_Flower.jef", "My_Flower.pes", "My_Flower_project.json", "My_Flower_threads.txt"]);
     for (const [n, data] of Object.entries(entries)) assert.ok(data.length > 50, n);
-    assert.equal(entries["My_Flower.pes"].subarray(0, 8).toString(), "#PES0001");
+    assert.equal(entries["My_Flower.pes"].subarray(0, 8).toString(), "#PES0060");
     assert.equal(JSON.parse(entries["My_Flower_project.json"]).name, "My Flower");
     assert.match(entries["My_Flower.dst"].subarray(0, 20).toString("latin1"), /^LA:My Flower/);
 

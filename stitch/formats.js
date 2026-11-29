@@ -262,10 +262,87 @@ export function writePEC(design, { label = "DESIGN" } = {}) {
   return b.out();
 }
 
+// PES version 6: real thread colors (exact RGB; Embrilliance: "use version
+// 5 and later for real threads"; version 1 only holds Brother chart
+// numbers, so colors snap to the nearest Brother thread). Then the design
+// as PES blocks for PC software, the PEC section machines sew from, and
+// the RGB addendum. Layout as PE-Design and pyembroidery write it.
 export function writePES(design, opts = {}) {
-  // PES version 1, header only: Brother machines read the PEC section.
-  const head = new Bytes().str("#PES0001").i32le(22).pad(10, 0);
-  return Uint8Array.from([...head.out(), ...writePEC(design, opts)]);
+  const b = new Bytes();
+  const str8 = (s) => { s = String(s ?? "").replace(/[^\x20-\x7e]/g, "").slice(0, 255); b.u8(s.length).str(s); };
+  const str16 = (s) => b.u16le(s.length).str(s);
+  const dv = new DataView(new ArrayBuffer(4));
+  const f32 = (v) => { dv.setFloat32(0, v, true); b.u8(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3)); };
+  const colors = design.colors;
+  if (colors.length > 255) throw new RangeError(`PES/PEC holds at most 255 color stops (this design has ${colors.length})`);
+  b.str("#PES0060");
+  const pecAt = b.length;
+  b.i32le(0);
+  // Header: name, page and grid settings, then the thread table.
+  b.u16le(1).str("02");
+  str8(String(opts.label ?? "DESIGN").slice(0, 32)); str8(""); str8(""); str8(""); str8("");
+  for (const v of [0, 0, 100, 100, 0, 200, 200, 100, 100, 100, 7, 19, 1, 1, 0, 100, 1, 0]) b.u16le(v);
+  b.u8(0);
+  for (const v of [1, 0, 0, 1, 0, 0]) f32(v);
+  b.u16le(0).u16le(0).u16le(0);
+  b.u16le(colors.length);
+  colors.forEach((c, i) => {
+    const t = nearestThread(c.rgb, PEC_THREADS);
+    str8(String(i + 1));
+    b.u8(c.rgb[0], c.rgb[1], c.rgb[2], 0).i32le(0xa); // 0xA: custom color
+    str8(`${c.hex.toUpperCase()} ~${t.name}`); str8("Threadmark"); str8("Custom");
+  });
+  // Blocks (0.1 mm, y down): stitch runs, and jumps as [from, to].
+  const blocks = [];
+  let x = 0, y = 0, cur = null;
+  for (const [cmd, mx, my, ci] of design.ops) {
+    if (cmd === CMD.COLOR || cmd === CMD.TRIM || cmd === CMD.END) { if (cmd !== CMD.TRIM || (cur && cur.flag === 0)) cur = null; continue; }
+    const nx = Math.round(mx * 10), ny = Math.round(my * 10);
+    if (cmd === CMD.STITCH) {
+      if (!cur || cur.flag !== 0 || cur.color !== ci) { cur = { flag: 0, color: ci, pts: [] }; blocks.push(cur); }
+      cur.pts.push([nx, ny]);
+    } else if (cmd === CMD.JUMP) {
+      if (!cur || cur.flag !== 1 || cur.color !== ci) { cur = { flag: 1, color: ci, pts: [[x, y], [nx, ny]] }; blocks.push(cur); }
+      else cur.pts[1] = [nx, ny];
+    }
+    x = nx; y = ny;
+  }
+  const e = extents(design, false), W = e.maxX - e.minX, H = e.maxY - e.minY;
+  b.u16le(blocks.length ? 1 : 0); // distinct block objects
+  if (blocks.length) {
+    b.u16le(0xffff).u16le(0);
+    str16("CEmbOne");
+    b.pad(16, 0);
+    for (const v of [1, 0, 0, 1, 350 + 650 - W / 2, 100 + H + 900 - H / 2]) f32(v);
+    b.u16le(1).u16le(0).u16le(0).u16le(W).u16le(H).pad(8, 0);
+    b.u16le(blocks.length);
+    b.u16le(0xffff).u16le(0);
+    str16("CSewSeg");
+    const log = [];
+    let prev = -1;
+    blocks.forEach((k, i) => {
+      if (i) b.u16le(0x8003);
+      if (k.color !== prev) { log.push([i, k.color]); prev = k.color; }
+      b.u16le(k.flag).u16le(k.color).u16le(k.pts.length);
+      for (const [px, py] of k.pts) b.u16le(px - e.minX).u16le(py - e.maxY);
+    });
+    b.u16le(log.length);
+    for (const [i, c] of log) b.u16le(i).u16le(c);
+    b.u16le(0).u16le(0);
+    b.i32le(0).i32le(0);
+    for (let i = 0; i < log.length; i++) b.i32le(i).i32le(0);
+  } else b.u16le(0).u16le(0);
+  const at = b.length;
+  b.set(pecAt, at, at >> 8, at >> 16, at >> 24);
+  for (const v of writePEC(design, opts)) b.u8(v);
+  // Addendum: the PEC color list again, then each thread's RGB.
+  const idx = [Math.max(0, colors.length - 1), ...colors.map((c) => nearestThread(c.rgb, PEC_THREADS).index)];
+  for (const v of idx.slice(0, 128)) b.u8(v);
+  b.pad(Math.max(0, 128 - idx.length), 0x20);
+  for (let i = 0; i < colors.length; i++) b.pad(0x90, 0);
+  for (const c of colors) b.u8(c.rgb[2], c.rgb[1], c.rgb[0]);
+  b.u16le(0);
+  return b.out();
 }
 
 // ---------- ZIP (store) ----------

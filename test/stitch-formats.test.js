@@ -1,5 +1,5 @@
 // Threadmark machine formats, audited with decoders written from the format
-// descriptions (Tajima DST, Brother PES v1 + PEC, Janome JEF, Melco EXP),
+// descriptions (Tajima DST, Brother PES v6 + PEC, Janome JEF, Melco EXP),
 // independent of stitch/formats.js. Every design is decoded back to needle
 // positions and compared with the design's own coordinates, and every header
 // field is checked against what the decoded stitches say.
@@ -101,10 +101,9 @@ function decodeDST(buf) {
 
 // ---------- PES / PEC ----------
 function decodePES(buf, { colorsExpected } = {}) {
-  assert.equal(latin1(buf.subarray(0, 8)), "#PES0001");
+  assert.equal(latin1(buf.subarray(0, 8)), "#PES0060", "v6: real thread colors");
   const pec = i32(buf, 8);
-  assert.equal(pec, 22, "truncated v1: PEC follows the 22-byte header");
-  assert.deepEqual([...buf.subarray(12, 22)], new Array(10).fill(0));
+  assert.ok(pec > 12 && pec < buf.length, "PEC offset inside the file");
   const P = buf.subarray(pec);
   assert.equal(latin1(P.subarray(0, 3)), "LA:");
   const label = latin1(P.subarray(3, 19));
@@ -150,7 +149,10 @@ function decodePES(buf, { colorsExpected } = {}) {
   }
   assert.equal(i, blockLen, "block length field points just past the 0xFF");
   const thumbs = B.subarray(blockLen);
-  assert.equal(thumbs.length, 228 * (nColors + 1), "one 48x38 thumbnail plus one per color, and nothing else");
+  // One 48x38 thumbnail plus one per color, then the v6 addendum: the
+  // color list (128 bytes), 0x90 blank bytes and an RGB triple per thread, 2 zero bytes.
+  const rest = thumbs.length - 228 * (nColors + 1), k = (rest - 130) / 0x93;
+  assert.ok(Number.isInteger(k) && (k === nColors || k === 0), `thumbnails plus addendum, and nothing else (${rest} bytes after the thumbnails)`);
   return { label, palette, nColors, width, height, startX, startY, tokens: t.out, end: t.pos, forms, thumbs };
 }
 
@@ -448,4 +450,21 @@ test("formats: digitized designs, with and without return to origin", () => {
     assert.ok(trims > 0);
     if (returnToOrigin) assert.deepEqual(dst.end, [0, 0]);
   }
+});
+
+test("PES v6: the header thread table holds each stop's exact RGB, the blocks hold every stitch", () => {
+  const rgbs = [[31, 58, 95], [242, 238, 227], [232, 163, 61]];
+  const ops = [];
+  rgbs.forEach((_, ci) => { if (ci) ops.push([CMD.TRIM, ci, ci, ci - 1], [CMD.COLOR, ci, ci, ci]); for (let k = 0; k < 5; k++) ops.push([CMD.STITCH, ci * 3 + k * 0.7, k * 0.5, ci]); });
+  ops.push([CMD.END, 0, 0, 2]);
+  const d = finish(ops, rgbs.map((rgb) => ({ rgb, hex: "#" + rgb.map((v) => v.toString(16).padStart(2, "0")).join("") })));
+  const buf = writePES(d, { label: "rgb" });
+  let i = 12;
+  const s8 = () => { const n = buf[i++]; const t = latin1(buf.subarray(i, i + n)); i += n; return t; };
+  i += 4; for (let k = 0; k < 5; k++) s8(); i += 36 + 1 + 24 + 6;
+  const n = buf[i] | (buf[i + 1] << 8); i += 2;
+  assert.equal(n, 3);
+  for (let k = 0; k < n; k++) { s8(); assert.deepEqual([buf[i], buf[i + 1], buf[i + 2]], rgbs[k]); i += 4; assert.equal(i32(buf, i), 0xa); i += 4; s8(); s8(); s8(); }
+  const tail = [...buf.subarray(buf.length - 2 - 9, buf.length - 2)];
+  assert.deepEqual(tail, rgbs.flatMap(([r, g, b]) => [b, g, r]), "RGB addendum");
 });

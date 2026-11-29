@@ -1152,6 +1152,16 @@ function sewChains_(plan, chains, scan, kind) {
         const endP = plan.mm(scan.toXY(ub, v));
         const back = pens.length >= 2 ? pens[pens.length - 2] : null;
         if (back && Math.hypot(endP[0] - back[0], endP[1] - back[1]) < o.satinSpacing * 0.45) ub = ua + (ub - ua) * 0.62;
+        // Needle holes per 0.25 mm spot across the whole shape: where
+        // sections meet (a corner of a small shape) strokes converge, so a
+        // stroke whose point would make a third hole there stops short.
+        if (plan.holes) {
+          const hk = (q) => Math.floor(q[0] / 0.25) * 65536 + Math.floor(q[1] / 0.25);
+          const u0 = ub;
+          for (const f of [1, 0.85, 0.7, 0.55]) { const t = ua + (u0 - ua) * f; ub = t; if ((plan.holes.get(hk(plan.mm(scan.toXY(t, v)))) ?? 0) < 2) break; }
+          const q = plan.mm(scan.toXY(ub, v)), k2 = hk(q);
+          plan.holes.set(k2, (plan.holes.get(k2) ?? 0) + 1);
+        }
         // Needle only at the two edges: consecutive strokes zigzag across.
         if (k === 0) { const s0 = plan.mm(scan.toXY(ua, v)); plan.stitch(s0); pens.push(s0); }
         else {
@@ -1159,7 +1169,8 @@ function sewChains_(plan, chains, scan, kind) {
           // along a curved edge) gets a needle point at its start, so the
           // step doesn't add to the stroke's length.
           const s0 = plan.mm(scan.toXY(ua, v));
-          if (Math.hypot(s0[0] - plan.pen[0], s0[1] - plan.pen[1]) > 1.5) plan.stitch(s0);
+          const firstTo = plan.mm(scan.toXY(ua + (ub - ua) / Math.max(1, Math.ceil(Math.abs(ub - ua) / (o.satinMaxStitch / cell))), v));
+          if (Math.hypot(s0[0] - plan.pen[0], s0[1] - plan.pen[1]) > 1.5 || Math.hypot(firstTo[0] - plan.pen[0], firstTo[1] - plan.pen[1]) > o.satinMaxStitch) plan.stitch(s0);
         }
         const n = Math.max(1, Math.ceil(Math.abs(ub - ua) / (o.satinMaxStitch / cell)));
         // Split strokes stagger their split points: odd rows split at the
@@ -2166,9 +2177,31 @@ export function digitize(image, options = {}) {
     }
   }
 
+  // A column folds when its strokes cross each other (a turn tighter than
+  // its width): sewn as a column it would fan and pile thread at the pivot,
+  // so such a shape is sewn as angled satin sections instead.
+  function folds(paths, c, ids_, dist_, col) {
+    const narrow = col.widthMM < 2 ? 1 + 0.3 * Math.min(1, 2 - col.widthMM) : 1;
+    const spPx = (o.satinSpacing * narrow) / 2 / cell;
+    const cross = (p, q) => {
+      const d = (a, b, c2) => (b[0] - a[0]) * (c2[1] - a[1]) - (b[1] - a[1]) * (c2[0] - a[0]);
+      const d1 = d(p.A, p.B, q.A), d2 = d(p.A, p.B, q.B), d3 = d(q.A, q.B, p.A), d4 = d(q.A, q.B, p.B);
+      return d1 * d2 < 0 && d3 * d4 < 0;
+    };
+    let n = 0, bad = 0;
+    for (const P of paths) {
+      const S = columnStrokes(P, col.g.nodes, c, ids_, dist_, gw, spPx).filter((st) => st.A);
+      for (let i = 0; i < S.length; i++) {
+        n++;
+        for (let j = i + 1; j < Math.min(S.length, i + 6); j++) if (cross(S[i], S[j])) { bad++; break; }
+      }
+    }
+    return n > 0 && bad / n > 0.03;
+  }
+
   function sewSatinShape(c, ids_, dist_, underlay) {
     const col = columnPlan(c, ids_, dist_);
-    if (col) {
+    if (col && !folds(col.paths, c, ids_, dist_, col)) {
       if (underlay && col.widthMM >= 2.5) edgeRun(c, ids_, dist_, Math.min(0.8, col.widthMM * 0.2), 2.0);
       sewColumns(c, ids_, dist_, underlay, col);
       return;
@@ -2204,6 +2237,7 @@ export function digitize(image, options = {}) {
       left.delete(k);
       return k;
     };
+    plan.holes = new Map();
     const top = (k) => {
       const sc = scanRows(inSec(k), secBox[k], S.angles[k], sp);
       extend(sc.rows);
@@ -2224,6 +2258,7 @@ export function digitize(image, options = {}) {
       }
       for (const k of order.reverse()) top(k);
     } else while (left.size) top(nearest());
+    plan.holes = null;
   }
 
   // Center the design on (0, 0).
