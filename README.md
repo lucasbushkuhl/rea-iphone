@@ -157,6 +157,30 @@ Embrilliance manual, and digitizing references.
 
 Each material also shows stabilizer and needle advice.
 
+**Applique** (optional) cuts large flat areas from fabric instead of
+filling them. The machine stops after each step, and each step is grouped
+across all pieces so it stops as few times as possible:
+
+1. Placement lines for all pieces; you lay the fabric.
+2. A zigzag tack-down; you trim the fabric close.
+3. A 3 mm satin cover over each raw edge, sewn in its place in the layering.
+
+The ZIP includes a 1:1 SVG cut file for ScanNCut, Cricut or Silhouette.
+
+**Background stipple** (optional) sews a quilting meander around the
+design, 3 mm apart and kept 2 mm clear of the design. The meander never
+crosses itself and is sewn last.
+
+**Designs bigger than the hoop** are split automatically into hoopings that
+fit the chosen sewing field:
+
+- Fill rows are cut at the seams with 1 mm of overlap. Rows that turn beyond
+  a seam are rejoined by a short run, so a part has about as many trims as
+  the original.
+- Each part starts with alignment crosses on its shared edges.
+- Every part comes in all four formats, with written re-hooping
+  instructions.
+
 **Patches** are built like the professional twill patches: a guide line (the
 machine stops so you can lay the twill), a 2.5 mm zigzag tack-down, a
 3.8 mm satin border, then the artwork, and an optional cutting line.

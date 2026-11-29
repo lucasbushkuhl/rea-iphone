@@ -205,6 +205,40 @@ test("manual rules: return to origin, no short stitches, basting box, density ch
   assert.ok(d.stats.maxLayers > 1 && Number.isFinite(d.stats.overDenseMM2));
 });
 
+test("applique, stipple and hoop splitting", async () => {
+  const { splitForHoop } = await import("../stitch/engine.js");
+  const { writeCutSVG } = await import("../stitch/formats.js");
+  const W = 400, H = 400, data = new Uint8ClampedArray(W * H * 4);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    let c = [255, 255, 255];
+    if (Math.hypot(x - 200, y - 200) < 140) c = [40, 90, 180];
+    if (Math.hypot(x - 200, y - 200) < 40) c = [240, 200, 40];
+    data.set([...c, 255], (y * W + x) * 4);
+  }
+  const img = { width: W, height: H, data };
+  // Applique: placement and tack-down stops before the covers; a cut file.
+  const a = digitize(img, { widthMM: 100, applique: true });
+  const kinds = a.colors.map((c) => c.kind);
+  assert.equal(kinds[0], "applique-placement");
+  assert.equal(kinds[1], "applique-tackdown");
+  assert.ok(a.applique.length >= 1 && a.applique[0].path.length > 50);
+  assert.match(new TextDecoder().decode(writeCutSVG(a)), /^<svg[^>]+width="[\d.]+mm"/);
+  // Stipple: sewn last, outside the design, no long stitches.
+  const s = digitize(img, { widthMM: 100, stipple: true });
+  assert.equal(s.colors.at(-1).kind, "stipple");
+  let prev = null, longest = 0;
+  for (const [cmd, x, y] of s.ops) { if (cmd === CMD.STITCH && prev) longest = Math.max(longest, Math.hypot(x - prev[0], y - prev[1])); if (cmd <= 1) prev = [x, y]; }
+  assert.ok(longest <= 8.1, `longest ${longest}`);
+  // Splitting: every part fits the field and the stitching is kept.
+  const big = digitize(img, { widthMM: 240 });
+  assert.equal(splitForHoop(big, 260, 260), null);
+  const parts = splitForHoop(big, 130, 180);
+  assert.ok(parts.length >= 2);
+  for (const p of parts) { assert.ok(p.fits, `${p.name} ${p.design.widthMM}x${p.design.heightMM}`); assert.equal(p.design.colors[0].kind, "alignment"); }
+  const total = parts.reduce((t, p) => t + p.design.stats.stitches, 0);
+  assert.ok(total >= big.stats.stitches * 0.95 && total <= big.stats.stitches * 1.25, `${total} vs ${big.stats.stitches}`);
+});
+
 // Positions the encoder should produce: absolute 0.1 mm, needle moves only.
 function expected(d, yUp) {
   const pts = [];

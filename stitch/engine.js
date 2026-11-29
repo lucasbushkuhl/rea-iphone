@@ -59,6 +59,13 @@ export const DEFAULTS = Object.freeze({
   knockdownColor: null,    // [r,g,b] thread for the knockdown (usually the fabric color)
   patch: false,            // patch: placement line first, satin border last
   patchMargin: 2.5,        // mm from the design to the border's inner edge
+  applique: false,         // large flat areas become fabric: placement, tack-down, satin cover
+  appliqueMinArea: 600,    // mm²: fills at least this big become applique
+  appliqueCover: 3,        // mm satin cover over the fabric's raw edge
+  stipple: false,          // background stipple (quilting meander) around the design, sewn last
+  stippleSpacing: 3,       // mm between meander lines
+  stippleMargin: 10,       // mm the stipple area extends past the design
+  stippleGap: 2,           // mm clear gap between the design and the stipple
   patchBorder: 3.8,        // mm border width (professional patches: ~3.8 mm satin)
   cutLine: false,          // patch: a 2 mm run outside the border, sewn last, to cut along
 });
@@ -1356,6 +1363,162 @@ function patchBand(designPx, w, h, cell, marginMM, borderMM) {
   return { ids, dist, comp, centerline, outline };
 }
 
+// Stipple: a random spanning tree on a grid of nodes 2*spacing apart, inside
+// the stipple area; the outline of the tree's thin shape is one closed,
+// non-crossing meander whose lines are `spacing` apart.
+function stipplePath(designPx, w, h, cell, spacingMM, marginMM, gapMM, seed) {
+  const p = Math.max(1, spacingMM / cell); // fine-grid pixel, in working pixels
+  const near = dilate(designPx, w, h, Math.round(gapMM / cell));
+  let x0 = w, y0 = h, x1 = -1, y1 = -1;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (designPx[y * w + x]) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  if (x1 < 0) return [];
+  const m = marginMM / cell;
+  const X0 = Math.max(0, x0 - m), Y0 = Math.max(0, y0 - m), X1 = Math.min(w - 1, x1 + m), Y1 = Math.min(h - 1, y1 + m);
+  const FW = Math.floor((X1 - X0) / p), FH = Math.floor((Y1 - Y0) / p);
+  // A fine cell is usable when its whole square is clear of the design gap.
+  const ok = (fx, fy) => {
+    if (fx < 0 || fy < 0 || fx >= FW || fy >= FH) return false;
+    for (let j = 0; j <= 2; j++) for (let i = 0; i <= 2; i++) {
+      const x = Math.min(w - 1, Math.round(X0 + (fx + i / 2) * p)), y = Math.min(h - 1, Math.round(Y0 + (fy + j / 2) * p));
+      if (near[y * w + x]) return false;
+    }
+    return true;
+  };
+  const NW = Math.floor((FW + 1) / 2), NH = Math.floor((FH + 1) / 2);
+  const node = (i, j) => ok(2 * i, 2 * j);
+  const mask = new Uint8Array(FW * FH);
+  const seen = new Uint8Array(NW * NH);
+  const rnd = rng(seed);
+  // Largest connected area only: start at the usable node with most room.
+  let start = -1;
+  for (let k = 0; k < NW * NH && start < 0; k++) { const i = k % NW, j = (k - i) / NW; if (node(i, j)) start = k; }
+  if (start < 0) return [];
+  const stack = [start]; seen[start] = 1; mask[(2 * Math.floor(start / NW)) * FW + 2 * (start % NW)] = 1;
+  while (stack.length) {
+    const k = stack[stack.length - 1], i = k % NW, j = (k - i) / NW;
+    const opts = [[1, 0], [-1, 0], [0, 1], [0, -1]].filter(([a, b]) => { const I = i + a, J = j + b; return I >= 0 && J >= 0 && I < NW && J < NH && !seen[J * NW + I] && node(I, J) && ok(2 * i + a, 2 * j + b); });
+    if (!opts.length) { stack.pop(); continue; }
+    const [a, b] = opts[Math.floor(rnd() * opts.length)];
+    const I = i + a, J = j + b, kk = J * NW + I;
+    seen[kk] = 1; mask[(2 * j + b) * FW + 2 * i + a] = 1; mask[2 * J * FW + 2 * I] = 1;
+    stack.push(kk);
+  }
+  // Trace the outline of the mask along pixel corners (interior on the
+  // right). The tree has no loops, so this is one closed curve.
+  const inM = (x, y) => x >= 0 && y >= 0 && x < FW && y < FH && mask[y * FW + x] === 1;
+  let sx = -1, sy = -1;
+  for (let k = 0; k < FW * FH; k++) if (mask[k]) { sx = k % FW; sy = (k - sx) / FW; break; }
+  // Start at the top-left corner of the first pixel, heading right.
+  const pts = [];
+  let cx = sx, cy = sy, dx = 1, dy = 0;
+  const startState = `${cx},${cy},${dx},${dy}`;
+  for (let guard = 0; guard < 8 * FW * FH + 8; guard++) {
+    pts.push([cx, cy]);
+    cx += dx; cy += dy;
+    // Cells around corner (cx, cy) relative to heading: front-left / front-right.
+    const L = (ddx, ddy) => (ddx === 1 ? [cx, cy - 1] : ddx === -1 ? [cx - 1, cy] : ddy === 1 ? [cx, cy] : [cx - 1, cy - 1]);
+    const R = (ddx, ddy) => (ddx === 1 ? [cx, cy] : ddx === -1 ? [cx - 1, cy - 1] : ddy === 1 ? [cx - 1, cy] : [cx, cy - 1]);
+    // Right-hand rule: turn right if possible, else straight, else left.
+    const rdx = -dy, rdy = dx, ldx = dy, ldy = -dx;
+    if (inM(...R(rdx, rdy)) && !inM(...L(rdx, rdy))) { dx = rdx; dy = rdy; }
+    else if (inM(...R(dx, dy)) && !inM(...L(dx, dy))) { /* straight */ }
+    else { dx = ldx; dy = ldy; }
+    if (`${cx},${cy},${dx},${dy}` === startState) break;
+  }
+  // Corners to working pixels, then two rounds of corner cutting (smooth).
+  let path = pts.map(([x, y]) => [X0 + x * p, Y0 + y * p]);
+  for (let r = 0; r < 2; r++) {
+    const q = [];
+    for (let i = 0; i < path.length; i++) { const a = path[i], b = path[(i + 1) % path.length]; q.push([a[0] * 0.75 + b[0] * 0.25, a[1] * 0.75 + b[1] * 0.25], [a[0] * 0.25 + b[0] * 0.75, a[1] * 0.25 + b[1] * 0.75]); }
+    path = q;
+  }
+  return path.length ? [...path, path[0]] : path;
+}
+
+// Splits a design that is bigger than the hoop's sewing field into parts
+// (rows x columns) sewn in separate hoopings. Each stitched section goes to
+// the part its middle falls in; parts are re-centered on their own field and
+// start with two alignment crosses on each shared edge, sewn in every part
+// that shares it, so the fabric can be lined up for the next hooping.
+export function splitForHoop(design, fieldW, fieldH, overlap = 10) {
+  const W = design.widthMM, H = design.heightMM, b = design.bounds;
+  const fits = (w, h) => w <= fieldW && h <= fieldH;
+  if (fits(W, H)) return null;
+  const cols = Math.max(1, Math.ceil((W - overlap) / (fieldW - overlap))), rows = Math.max(1, Math.ceil((H - overlap) / (fieldH - overlap)));
+  const cw = (b.maxX - b.minX) / cols, ch = (b.maxY - b.minY) / rows;
+  const parts = [];
+  for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) parts.push({ r, c, sections: [] });
+  // Each part keeps the stitches in its own field (plus 1 mm of overlap so
+  // the parts meet). Where stitching leaves the field and comes back close
+  // by (fill rows turning beyond the seam), the part stitches straight
+  // across the gap; otherwise it starts a new section (tied and trimmed).
+  const inside = (P, x, y, h) => x >= b.minX + P.c * cw - h && x <= b.minX + (P.c + 1) * cw + h && y >= b.minY + P.r * ch - h && y <= b.minY + (P.r + 1) * ch + h;
+  const lap = Math.min(1, overlap / 2);
+  for (const P of parts) {
+    let cur = null, last = null, lastCi = null, skipped = false;
+    for (const op of design.ops) {
+      if (op[0] !== CMD.STITCH) { if (op[0] !== CMD.END) { cur = null; last = null; } continue; }
+      if (!inside(P, op[1], op[2], lap)) { skipped = true; continue; }
+      const gap = last ? Math.hypot(op[1] - last[1], op[2] - last[2]) : Infinity;
+      const cont = cur && last && lastCi === op[3] && (!skipped || gap <= 10);
+      if (!cont) { cur = { ops: [], ci: op[3] }; P.sections.push(cur); }
+      else if (skipped && gap > 2.5) {
+        // Run along the seam in short stitches to the next row.
+        const n = Math.ceil(gap / 2.5);
+        for (let i = 1; i < n; i++) cur.ops.push([CMD.STITCH, last[1] + ((op[1] - last[1]) * i) / n, last[2] + ((op[2] - last[2]) * i) / n, op[3]]);
+      }
+      cur.ops.push(op);
+      last = op; lastCi = op[3]; skipped = false;
+    }
+    P.sections = P.sections.filter((x) => x.ops.length > 1);
+  }
+  const names = rows > 1 && cols === 1 ? ["top", ...Array.from({ length: rows - 2 }, (_, i) => `middle${i + 1}`), "bottom"] : null;
+  const out = [];
+  for (const part of parts) {
+    if (!part.sections.length) continue;
+    const ops = [], colors = [];
+    const ox = b.minX + (part.c + 0.5) * cw, oy = b.minY + (part.r + 0.5) * ch;
+    // Alignment crosses on the shared edges (same physical spot in each part).
+    const marks = [];
+    const cross = (x, y) => [[x - 4, y], [x, y], [x + 4, y], [x, y], [x, y - 4], [x, y], [x, y + 4], [x, y]];
+    if (part.c > 0) { const x = b.minX + part.c * cw; marks.push(cross(x, oy - ch / 4), cross(x, oy + ch / 4)); }
+    if (part.c < cols - 1) { const x = b.minX + (part.c + 1) * cw; marks.push(cross(x, oy - ch / 4), cross(x, oy + ch / 4)); }
+    if (part.r > 0) { const y = b.minY + part.r * ch; marks.push(cross(ox - cw / 4, y), cross(ox + cw / 4, y)); }
+    if (part.r < rows - 1) { const y = b.minY + (part.r + 1) * ch; marks.push(cross(ox - cw / 4, y), cross(ox + cw / 4, y)); }
+    const stopOf = new Map();
+    const useColor = (ci, c) => { if (!stopOf.has(ci) || ops.length && ops[ops.length - 1]?.[3] !== stopOf.get(ci)) { if (colors.length) ops.push([CMD.TRIM, ...ops[ops.length - 1].slice(1, 3), colors.length - 1], [CMD.COLOR, ...ops[ops.length - 1].slice(1, 3), colors.length]); colors.push({ ...c }); stopOf.set(ci, colors.length - 1); } return stopOf.get(ci); };
+    if (marks.length) {
+      colors.push({ rgb: [20, 20, 20], hex: "#141414", thread: "alignment", kind: "alignment" });
+      for (const m of marks) { ops.push([CMD.JUMP, m[0][0] - ox, m[0][1] - oy, 0]); for (const [x, y] of m) ops.push([CMD.STITCH, x - ox, y - oy, 0]); }
+      stopOf.set(-1, 0);
+    }
+    let lastCi = null;
+    for (const s of part.sections) {
+      const src = design.colors[s.ci];
+      if (lastCi !== s.ci) {
+        if (colors.length) { const L = ops[ops.length - 1]; ops.push([CMD.TRIM, L[1], L[2], colors.length - 1], [CMD.COLOR, L[1], L[2], colors.length]); }
+        colors.push({ rgb: src.rgb, hex: src.hex, thread: src.thread, kind: src.kind });
+        lastCi = s.ci;
+      } else if (ops.length) { const L = ops[ops.length - 1]; ops.push([CMD.TRIM, L[1], L[2], colors.length - 1]); }
+      const ci = colors.length - 1;
+      const pts = s.ops.map((o) => [o[1] - ox, o[2] - oy]);
+      // Ties at both ends: each cut section is trimmed on its own.
+      const tie = (a, toward) => { const d = Math.hypot(toward[0] - a[0], toward[1] - a[1]) || 1, q = [a[0] + ((toward[0] - a[0]) / d) * 0.7, a[1] + ((toward[1] - a[1]) / d) * 0.7]; return [q, a, q, a]; };
+      ops.push([CMD.JUMP, pts[0][0], pts[0][1], ci]);
+      if (pts.length > 1) for (const q of tie(pts[0], pts[1])) ops.push([CMD.STITCH, q[0], q[1], ci]);
+      for (const q of pts) ops.push([CMD.STITCH, q[0], q[1], ci]);
+      if (pts.length > 1) for (const q of tie(pts[pts.length - 1], pts[pts.length - 2])) ops.push([CMD.STITCH, q[0], q[1], ci]);
+    }
+    void useColor;
+    const L = ops[ops.length - 1];
+    ops.push([CMD.TRIM, L[1], L[2], L[3]], [CMD.JUMP, 0, 0, L[3]], [CMD.END, 0, 0, L[3]]);
+    const d = finish(ops.map(([cmd, x, y, ci]) => [cmd, round1(x), round1(y), ci]), colors);
+    const name = names ? names[part.r] : `r${part.r + 1}c${part.c + 1}`;
+    out.push({ name, index: out.length + 1, design: d, offset: [round1(ox), round1(oy)], fits: fits(d.widthMM, d.heightMM) || fits(d.heightMM, d.widthMM) });
+  }
+  return out;
+}
+
 // ---------- main ----------
 export function digitize(image, options = {}) {
   const preset = FABRICS[options.fabric ?? DEFAULTS.fabric] ?? {};
@@ -1390,8 +1553,8 @@ export function digitize(image, options = {}) {
 
   // Patches: widthMM is the whole patch; the artwork leaves room for the
   // margin and the border, and the working area grows to hold them.
-  if (o.patch) {
-    const P = o.patchMargin + o.patchBorder + 1;
+  if (o.patch || o.stipple) {
+    const P = (o.patch ? o.patchMargin + o.patchBorder + 1 : 0) + (o.stipple ? o.stippleMargin + 1 : 0);
     const artW = Math.max(10, Math.min(400, o.widthMM) - 2 * P);
     const k = crop.w / artW;
     crop.x -= P * k; crop.y -= P * k; crop.w += 2 * P * k; crop.h += 2 * P * k; crop.x2 = crop.x + crop.w; crop.y2 = crop.y + crop.h;
@@ -1721,6 +1884,37 @@ export function digitize(image, options = {}) {
     sewSatinShape(patch.comp, patch.ids, patch.dist, true);
   }
 
+  // Applique: large flat fills are cut from fabric instead of stitched.
+  // As on professional applique files (and grouped by step across pieces,
+  // so the machine stops as few times as possible): placement lines for
+  // every piece (machine stops: lay the fabric), tack-down (stop: trim the
+  // fabric close), then each piece's satin cover in its place in the order.
+  const appliques = [];
+  if (o.applique) {
+    for (const c of comps) {
+      if (c.type !== "fill" || hasBlend[c.id] || c.area * cell * cell < o.appliqueMinArea) continue;
+      const line = closeLoop(ringPath(c, 0.3));
+      if (line.length < 8) continue;
+      c.applique = true;
+      appliques.push({ c, line, tack: closeLoop(ringPath(c, Math.min(1.2, o.appliqueCover * 0.4))) });
+    }
+    const byLabel = new Map();
+    for (const a of appliques) (byLabel.get(a.c.label) ?? byLabel.set(a.c.label, []).get(a.c.label)).push(a);
+    for (const [label, list] of byLabel) {
+      const rgb = labToRgb(...paletteLab[label]);
+      newStop(rgb, label, "applique-placement");
+      plan.ownArea = null;
+      for (const a of list) { plan.tag = a.c.id; sewRun(plan, a.line, 2.0); }
+      newStop(rgb, label, "applique-tackdown");
+      for (const a of list) { plan.tag = a.c.id; sewZigzag(plan, a.tack, 1.0, 1.2); }
+    }
+  }
+  function ringPath(c, insetMM) {
+    const inset = insetMM / cell, ring = new Int32Array(gw * gh).fill(-1);
+    for (let y = c.y0; y <= c.y1; y++) for (let x = c.x0; x <= c.x1; x++) { const i = y * gw + x; if (ids[i] === c.id && dist[i] >= inset && dist[i] < inset + 1.5) ring[i] = 0; }
+    return skeletonPath({ id: 0, x0: c.x0, y0: c.y0, x1: c.x1, y1: c.y1 }, ring, gw, penPx());
+  }
+
   const remaining = below.map((b) => b.length);
   const avail = new Set(comps.filter((c) => remaining[c.id] === 0).map((c) => c.id));
   const center = [gw / 2, gh / 2];
@@ -1760,6 +1954,20 @@ export function digitize(image, options = {}) {
     for (const r of above[next]) if (--remaining[r] === 0 && !sewn[r]) avail.add(r);
   }
 
+  if (o.stipple) {
+    // Background stipple: a meander that never crosses itself, kept a clear
+    // gap away from the design, sewn last in the main thread.
+    const path = stipplePath(designPx, gw, gh, cell, o.stippleSpacing, o.stippleMargin, o.stippleGap, 7);
+    if (path.length > 2) {
+      const main = comps.reduce((b, c) => (c.area > b.area ? c : b), comps[0]).label;
+      newStop(labToRgb(...paletteLab[main]), main, "stipple");
+      plan.ownArea = null;
+      plan.laying = true;
+      sewRun(plan, path, 2.5);
+      plan.laying = false;
+    }
+  }
+
   if (patch && o.cutLine) {
     // Cutting line: a 2 mm run just outside the border, for cutting out.
     newStop(o.cutLineColor ?? [34, 160, 64], "cutline", "cutline");
@@ -1776,6 +1984,15 @@ export function digitize(image, options = {}) {
     plan.entering = true;
     if (c.type === "run") { plan.laying = true; sewRun(plan, skeletonPath(c, ids, gw, penPx()), o.runStitch, o.bean); plan.laying = false; return; }
     if (c.type === "satin") { plan.ownArea = (x, y) => ids[y * gw + x] === c.id; sewSatinShape(c, ids, dist, o.underlay); return; }
+    if (c.applique) {
+      // Cover: a satin band over the fabric's raw edge (no underlay: the
+      // tack-down holds the fabric).
+      const band = new Int32Array(gw * gh).fill(-1), w = o.appliqueCover / cell;
+      for (let y = c.y0; y <= c.y1; y++) for (let x = c.x0; x <= c.x1; x++) { const i = y * gw + x; if (ids[i] === c.id && dist[i] <= w) band[i] = c.id; }
+      plan.ownArea = (x, y) => band[y * gw + x] === c.id;
+      sewSatinShape({ ...c, widthMM: o.appliqueCover }, band, distanceField(band, gw, gh), false);
+      return;
+    }
     const inside = inFill(c);
     plan.ownArea = (x, y) => inside(x + 0.5, y + 0.5);
     const box = fillMask(c).box;
@@ -2008,6 +2225,7 @@ export function digitize(image, options = {}) {
   const design = finish(ops, stops.map(({ rgb, thread, kind }) => ({ rgb, hex: hex(rgb), thread, kind })));
   design.stats.branches = plan.branches ?? 0;
   design.source = { crop, widthMM, heightMM, offsetX: -cx, offsetY: -cy };
+  if (appliques.length) design.applique = appliques.map((a) => ({ hex: hex(labToRgb(...paletteLab[a.c.label])), path: a.line.map(([x, y]) => [round1(x * cell - cx), round1(y * cell - cy)]) }));
   design.timeMs = Date.now() - t0;
   // Benchmark/debug: the working grid and shapes, so a checker can verify
   // where every stitch lands (ops then carry [.., shapeId, mode]).

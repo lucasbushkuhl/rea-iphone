@@ -313,3 +313,15 @@ export function colorSheet(design, name, material) {
   );
   return new TextEncoder().encode(lines.join("\r\n") + "\r\n");
 }
+
+// Applique cut file: each piece's placement outline as an SVG path in
+// millimeters (1:1), for ScanNCut, Cricut or Silhouette.
+export function writeCutSVG(design) {
+  const parts = design.applique ?? [];
+  if (!parts.length) return null;
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const p of parts) for (const [x, y] of p.path) { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); }
+  const pad = 2, W = x1 - x0 + 2 * pad, H = y1 - y0 + 2 * pad;
+  const paths = parts.map((p) => `<path d="M${p.path.map(([x, y]) => `${(x - x0 + pad).toFixed(2)} ${(y - y0 + pad).toFixed(2)}`).join(" L")} Z" fill="none" stroke="${p.hex}" stroke-width="0.3"/>`).join("\n");
+  return new TextEncoder().encode(`<svg xmlns="http://www.w3.org/2000/svg" width="${W.toFixed(2)}mm" height="${H.toFixed(2)}mm" viewBox="0 0 ${W.toFixed(2)} ${H.toFixed(2)}">\n${paths}\n</svg>\n`);
+}

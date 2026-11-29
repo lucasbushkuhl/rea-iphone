@@ -1,7 +1,7 @@
 // Threadmark UI: load an image, digitize it in a worker, preview stitches,
 // download machine files.
-import { DEFAULTS, CMD, FABRICS as MATERIALS, hex } from "./engine.js";
-import { writeDST, writePES, writeJEF, writeEXP, zip, colorSheet, nearestThread, PEC_THREADS, JEF_THREADS } from "./formats.js";
+import { DEFAULTS, CMD, FABRICS as MATERIALS, hex, splitForHoop } from "./engine.js";
+import { writeDST, writePES, writeJEF, writeEXP, writeCutSVG, zip, colorSheet, nearestThread, PEC_THREADS, JEF_THREADS } from "./formats.js";
 import { SAMPLES } from "./samples.js";
 
 const $ = (id) => document.getElementById(id);
@@ -12,7 +12,7 @@ const store = {
 
 const NUMERIC = ["fillSpacing", "fillStitch", "satinSpacing", "satinMaxWidth", "pullComp", "underlap", "nestMax", "trimJumps", "minArea"];
 const PRESET_KEYS = ["fillSpacing", "fillStitch", "satinSpacing", "pullComp", "nestMax"];
-const CHECKS = ["removeBg", "removeHoles", "underlay", "ties", "blend", "patch", "cutLine", "baste"];
+const CHECKS = ["removeBg", "removeHoles", "underlay", "ties", "blend", "patch", "cutLine", "baste", "applique", "stipple"];
 // Sewing fields (mm) of common hoops.
 const HOOPS = [["4 × 4 in (100 × 100)", 100, 100], ["5 × 7 in (130 × 180)", 130, 180], ["6 × 10 in (160 × 260)", 160, 260], ["8 × 8 in (200 × 200)", 200, 200], ["8 × 12 in (200 × 300)", 200, 300], ["Cap front, flat hat hoop (76 × 51)", 76, 51], ["Jacket back (360 × 350)", 360, 350]];
 const FABRIC_COLORS = [["White", "#f7f7f4"], ["Heather gray", "#b9bcc2"], ["Black", "#1b1c1f"], ["Navy", "#1f2a44"], ["Red", "#a8212c"], ["Khaki", "#c8b48a"], ["Forest", "#2f4a36"]];
@@ -76,6 +76,8 @@ function options() {
   o.patchColor = hexToRgb($("patchColor").value);
   o.knockdownColor = hexToRgb(state.fabric);
   o.baste = $("baste").checked;
+  o.applique = $("applique").checked;
+  o.stipple = $("stipple").checked;
   // Basting thread that stands out from the fabric, so it is easy to remove.
   o.basteColor = luminance(state.fabric) > 0.5 ? [220, 30, 120] : [255, 230, 40];
   return o;
@@ -189,7 +191,7 @@ function syncChecks() { $("removeHoles").disabled = !$("removeBg").checked; $("p
 function applyDefaults() {
   for (const k of NUMERIC) $(k).value = k === "trimJumps" ? 3 : DEFAULTS[k];
   $("underlay").checked = true; $("ties").checked = true; $("blend").checked = true;
-  $("patch").checked = false; $("cutLine").checked = false;
+  $("patch").checked = false; $("cutLine").checked = false; $("applique").checked = false; $("stipple").checked = false;
   $("material").value = DEFAULTS.fabric;
   applyMaterial();
 }
@@ -285,7 +287,7 @@ function updateAll() {
   // Checks: hoop fit, density compared with professional files, stop limits.
   const [hn, hw, hh] = HOOPS[+$("hoop").value] ?? HOOPS[1];
   const w = d.widthMM, hgt = d.heightMM, warn = [];
-  if (!((w <= hw && hgt <= hh) || (w <= hh && hgt <= hw))) warn.push(`Too big for the ${hn} hoop (${Math.round(w)} × ${Math.round(hgt)} mm). Reduce the width or choose a larger hoop.`);
+  if (!((w <= hw && hgt <= hh) || (w <= hh && hgt <= hw))) { const parts = splitForHoop(d, hw, hh); warn.push(`Too big for the ${hn} hoop (${Math.round(w)} × ${Math.round(hgt)} mm): the ZIP includes the design split into ${parts?.length ?? "several"} hoopings with alignment marks and instructions. Or reduce the width or choose a larger hoop.`); }
   else if (!(w <= hw && hgt <= hh)) warn.push(`Fits the ${hn} hoop only rotated 90°: rotate the design on the machine.`);
   const area = Math.max(1, w * hgt);
   if (st.overDenseMM2 / area > 0.2 || st.maxLayers > 20) warn.push("Heavier than professional files in places (thread stacking). Consider the knit or woven material setting, or a larger size.");
@@ -300,7 +302,7 @@ function updateAll() {
   draw();
 }
 
-const KIND = { placement: "Guide line: machine stops, place the twill", tackdown: "Tack-down and satin border", knockdown: "Knockdown (fabric color)", cutline: "Cutting line", baste: "Basting box: remove after sewing" };
+const KIND = { placement: "Guide line: machine stops, place the twill", tackdown: "Tack-down and satin border", knockdown: "Knockdown (fabric color)", cutline: "Cutting line", baste: "Basting box: remove after sewing", "applique-placement": "Applique placement: machine stops, lay the fabric", "applique-tackdown": "Applique tack-down: then trim the fabric close", stipple: "Background stipple", alignment: "Alignment marks" };
 function renderThreads() {
   const d = state.design, cols = threadColors();
   $("threads").replaceChildren(...d.colors.map((c, i) => {
@@ -336,8 +338,29 @@ function files() {
     jef: { name: base + ".jef", data: writeJEF(d) },
     exp: { name: base + ".exp", data: writeEXP(d, { trimJumps: num("trimJumps") }) },
     txt: { name: base + "_threads.txt", data: colorSheet(d, label, MATERIALS[$("material").value]) },
+    ...(writeCutSVG(d) ? { svg: { name: base + "_applique_cut.svg", data: writeCutSVG(d) } } : {}),
+    ...splitFiles(d, label, base),
     json: { name: base + "_project.json", data: new TextEncoder().encode(JSON.stringify({ app: "Threadmark", name: label, created: new Date().toISOString(), settings: options(), threads: d.colors.map((c) => ({ hex: c.hex, kind: c.kind, stitches: c.stitches })), stats: d.stats }, null, 2)) },
   };
+}
+// Designs bigger than the chosen hoop: one set of files per hooping, with
+// alignment marks and written instructions.
+function splitFiles(d, label, base) {
+  const [hn, hw, hh] = HOOPS[+$("hoop").value] ?? HOOPS[1];
+  const parts = splitForHoop(d, hw, hh) ?? (hw !== hh ? splitForHoop(d, hh, hw) : null);
+  if (!parts) return {};
+  const out = {}, lines = [`${label}: ${Math.round(d.widthMM)} x ${Math.round(d.heightMM)} mm, split for the ${hn} hoop into ${parts.length} hoopings.`, ""];
+  for (const p of parts) {
+    const n = `${base}_part${p.index}_${p.name}`;
+    out[n + "_dst"] = { name: n + ".dst", data: writeDST(p.design, { label: `${label} ${p.index}`, trimJumps: num("trimJumps") }) };
+    out[n + "_pes"] = { name: n + ".pes", data: writePES(p.design, { label: `${label}${p.index}` }) };
+    out[n + "_jef"] = { name: n + ".jef", data: writeJEF(p.design) };
+    out[n + "_exp"] = { name: n + ".exp", data: writeEXP(p.design, { trimJumps: num("trimJumps") }) };
+    lines.push(`Part ${p.index} (${p.name}): ${p.design.widthMM} x ${p.design.heightMM} mm, centered ${p.offset[0]} mm right and ${p.offset[1]} mm down from the design center.${p.fits ? "" : " WARNING: larger than the hoop field."}`);
+  }
+  lines.push("", "Sew the parts in order. The first stop of each part sews alignment crosses on the shared edges:", "after re-hooping, jog the needle so the new part's crosses land exactly on the crosses already sewn, then continue.", "Float the fabric on hooped stabilizer or baste it, so it doesn't shift between hoopings.");
+  out.split = { name: base + "_hooping_instructions.txt", data: new TextEncoder().encode(lines.join("\r\n") + "\r\n") };
+  return out;
 }
 function save(name, data, type = "application/octet-stream") {
   const url = URL.createObjectURL(new Blob([data], { type }));
