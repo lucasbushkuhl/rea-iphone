@@ -694,12 +694,15 @@ function skeletonPath(comp, ids, w, start) {
 
 // ---------- the stitch list ----------
 class Plan {
-  constructor(opts, cell) { this.o = opts; this.cell = cell; this.ops = []; this.pen = null; this.tied = false; this.cut = true; this.colorIndex = -1; this.route = null; this.tag = -1; this.mode = ""; }
+  constructor(opts, cell) { this.o = opts; this.cell = cell; this.ops = []; this.pen = null; this.tied = false; this.cut = true; this.colorIndex = -1; this.route = null; this.tag = -1; this.mode = ""; this.laying = false; this.onLay = null; }
   mm(p) { return [p[0] * this.cell, p[1] * this.cell]; }
   push(cmd, p) {
     const op = [cmd, p[0], p[1], this.colorIndex];
     if (this.o.trace) op.push(this.tag, this.mode); // benchmark: which shape, and travel/tie stitches
     this.ops.push(op);
+    // Top stitching (not underlay, travel or ties) is recorded where it
+    // lands, so later travel knows which fabric is already covered.
+    if (cmd === CMD.STITCH && this.laying && !this.mode && this.pen && this.onLay) this.onLay(this.pen, p);
     if (cmd !== CMD.TRIM && cmd !== CMD.COLOR) this.pen = p;
   }
   stitch(p) {
@@ -730,17 +733,24 @@ class Plan {
     for (let i = 1; i <= n; i++) this.stitch([a[0] + ((p[0] - a[0]) * i) / n, a[1] + ((p[1] - a[1]) * i) / n]);
   }
   // Moves the needle to p (mm), next stitch heading toward `next`.
-  // Short moves are nested; moves that later stitching will cover travel
-  // as a run ("branching"); anything else gets tie-off, trim, jump, tie-in.
+  // A move travels as a run only where stitching still to come will hide
+  // it (a short straight hop when the line is hidden, "nesting"; otherwise
+  // a hidden route, "branching"); anything else gets tie-off, trim, jump,
+  // tie-in. Hops under 0.5 mm (across a seam) are always sewn.
   moveTo(p, next) {
     if (!this.pen || this.cut) { this.push(CMD.JUMP, p); this.tieAt(p, next); this.tied = true; this.cut = false; return; }
     const d = Math.hypot(p[0] - this.pen[0], p[1] - this.pen[1]);
     if (d < 0.25) return;
-    this.mode = "travel";
-    if (d <= this.o.nestMax) { this.runTo(p, this.o.nestStitch); this.mode = ""; return; }
-    const path = d <= this.o.branchMax ? this.route?.(this.pen, p) : null;
-    if (path) { for (const q of path.slice(1)) this.runTo(q, 2.2); this.branches = (this.branches ?? 0) + 1; this.mode = ""; return; }
-    this.mode = "";
+    const path = d <= this.o.branchMax ? this.route?.(this.pen, p) ?? (d <= 0.5 ? [this.pen, p] : null) : null;
+    if (path) {
+      this.mode = "travel";
+      const step = path.length === 2 && d <= this.o.nestMax ? this.o.nestStitch : 2.2;
+      for (const q of path.slice(1)) this.runTo(q, step);
+      if (d > this.o.nestMax || path.length > 2) this.branches = (this.branches ?? 0) + 1;
+      this.mode = "";
+      return;
+    }
+    if (this.o.trace) (this.trimLog ??= []).push({ shape: this.tag, from: this.pen, to: p, d });
     this.tieOff();
     this.push(CMD.TRIM, this.pen);
     this.push(CMD.JUMP, p);
@@ -1172,61 +1182,111 @@ export function digitize(image, options = {}) {
   const plan = new Plan(o, cell);
   const sewn = new Uint8Array(N);
   let curLabel = -1;
-  // Hidden travel ("branching"): a shortest route, on a 0.8 mm grid, through
-  // shapes that later stitching will cover (or this thread's own shapes),
-  // never across bare fabric or another thread already sewn.
-  const G = Math.max(1, Math.round(0.8 / cell)), GW = Math.ceil(gw / G), GH = Math.ceil(gh / G);
-  const cellCost = (gx, gy) => {
-    const x = Math.min(gw - 1, gx * G + (G >> 1)), y = Math.min(gh - 1, gy * G + (G >> 1));
-    if (plan.ownArea?.(x, y)) return 1; // inside the stitching area of the object being sewn
-    const r = ids[y * gw + x];
-    if (r < 0 || comps[r].type === "run") return Infinity;
-    if (sewn[r]) return comps[r].label === curLabel ? 4 : Infinity; // over its own color: allowed, discouraged
-    return 1;
+  // Hidden travel. A move may run under stitching still to come (the shape
+  // being sewn, or shapes not sewn yet), never across bare fabric, another
+  // thread's finished stitching or run stitches (a single run can't hide a
+  // travel). Over this thread's own finished stitching it is allowed but
+  // costs 2x (it shows a little). `laid` records where top stitching has
+  // landed (thread label + 1), so the finished part of the shape being sewn
+  // counts as finished too.
+  const laid = new Uint8Array(gw * gh);
+  plan.layLabel = 0;
+  plan.onLay = (a, b) => {
+    const ax = a[0] / cell, ay = a[1] / cell, bx = b[0] / cell, by = b[1] / cell;
+    const n = Math.ceil(Math.hypot(bx - ax, by - ay)) + 1, L = plan.layLabel;
+    for (let k = 0; k <= n; k++) {
+      const x = Math.floor(ax + ((bx - ax) * k) / n), y = Math.floor(ay + ((by - ay) * k) / n);
+      for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) { const X = x + i, Y = y + j; if (X >= 0 && Y >= 0 && X < gw && Y < gh) laid[Y * gw + X] = L; }
+    }
   };
+  const pxCost = (x, y) => {
+    if (x < 0 || y < 0 || x >= gw || y >= gh) return Infinity;
+    const i = y * gw + x, l = laid[i];
+    if (l === plan.layLabel) return 2; // this thread's finished stitching
+    if (plan.ownArea?.(x, y)) return 1; // the object being sewn will cover it
+    const r = ids[i];
+    if (r < 0 || comps[r].type === "run") return Infinity;
+    if (!sewn[r]) return 1; // a shape still to come covers it (even over a lower layer)
+    if (l) return Infinity; // another thread's finished stitching
+    return comps[r].label === curLabel ? 2 : Infinity;
+  };
+  // A straight hop is hidden when every 0.05 mm of it is, except within
+  // 0.35 mm of the two ends (needle points sit on pull-compensated row ends).
+  const endTol = 0.35 / cell;
+  const hiddenLine = (p, q, A, B, maxC = 1) => {
+    const L = Math.hypot(q[0] - p[0], q[1] - p[1]), n = Math.max(1, Math.ceil(L / 0.5));
+    for (let k = 0; k <= n; k++) {
+      const x = p[0] + ((q[0] - p[0]) * k) / n, y = p[1] + ((q[1] - p[1]) * k) / n;
+      if (Math.hypot(x - A[0], y - A[1]) < endTol || Math.hypot(x - B[0], y - B[1]) < endTol) continue;
+      if (pxCost(Math.floor(x), Math.floor(y)) > maxC) return false;
+    }
+    return true;
+  };
+  // Otherwise A* on a 0.3 mm grid, in the window a route no longer than
+  // branchMax can reach (the ellipse around both ends), then shortcut to the
+  // turning points a straight hidden line can't skip.
+  const RG = Math.max(1, Math.round(0.3 / cell));
   plan.route = (a, b) => {
-    const ax = Math.floor(a[0] / cell / G), ay = Math.floor(a[1] / cell / G), bx = Math.floor(b[0] / cell / G), by = Math.floor(b[1] / cell / G);
-    if ([ax, bx].some((v) => v < 0 || v >= GW) || [ay, by].some((v) => v < 0 || v >= GH)) return null;
-    const maxCost = (o.branchMax / (G * cell)) * 1.2;
-    const dist = new Float64Array(GW * GH).fill(Infinity), from = new Int32Array(GW * GH).fill(-1);
-    const start = ay * GW + ax, goal = by * GW + bx;
-    dist[start] = 0;
-    // Dijkstra with a binary heap.
-    const heap = [[0, start]];
-    const push = (e) => { heap.push(e); let i = heap.length - 1; while (i > 0) { const p = (i - 1) >> 1; if (heap[p][0] <= heap[i][0]) break; [heap[p], heap[i]] = [heap[i], heap[p]]; i = p; } };
-    const pop = () => { const t = heap[0], l = heap.pop(); if (heap.length) { heap[0] = l; let i = 0; for (;;) { const L = 2 * i + 1, R = L + 1; let m = i; if (L < heap.length && heap[L][0] < heap[m][0]) m = L; if (R < heap.length && heap[R][0] < heap[m][0]) m = R; if (m === i) break; [heap[m], heap[i]] = [heap[i], heap[m]]; i = m; } } return t; };
-    while (heap.length) {
-      const [dcur, k] = pop();
-      if (dcur > dist[k]) continue;
-      if (k === goal) break;
-      if (dcur > maxCost) return null;
-      const x = k % GW, y = (k - x) / GW;
-      for (const [dx, dy, w] of [[1, 0, 1], [-1, 0, 1], [0, 1, 1], [0, -1, 1], [1, 1, 1.414], [-1, -1, 1.414], [1, -1, 1.414], [-1, 1, 1.414]]) {
-        const X = x + dx, Y = y + dy; if (X < 0 || Y < 0 || X >= GW || Y >= GH) continue;
-        const kk = Y * GW + X;
-        const c = kk === goal ? 1 : cellCost(X, Y);
+    const A = [a[0] / cell, a[1] / cell], B = [b[0] / cell, b[1] / cell];
+    const d = Math.hypot(B[0] - A[0], B[1] - A[1]), maxLen = o.branchMax / cell;
+    if (d > maxLen) return null;
+    if (hiddenLine(A, B, A, B)) return [a, b];
+    const pad = Math.sqrt(Math.max(0, maxLen * maxLen - d * d)) / 2 + RG; // the ellipse's half-width
+    const cx0 = Math.max(0, Math.floor((Math.min(A[0], B[0]) - pad) / RG)), cy0 = Math.max(0, Math.floor((Math.min(A[1], B[1]) - pad) / RG));
+    const cx1 = Math.min(Math.ceil(gw / RG) - 1, Math.floor((Math.max(A[0], B[0]) + pad) / RG)), cy1 = Math.min(Math.ceil(gh / RG) - 1, Math.floor((Math.max(A[1], B[1]) + pad) / RG));
+    const W = cx1 - cx0 + 1, H = cy1 - cy0 + 1;
+    const cellOf = (P) => Math.min(H - 1, Math.max(0, Math.floor(P[1] / RG) - cy0)) * W + Math.min(W - 1, Math.max(0, Math.floor(P[0] / RG) - cx0));
+    const start = cellOf(A), goal = cellOf(B);
+    const ctr = (k) => [((k % W) + cx0) * RG + RG / 2, (Math.floor(k / W) + cy0) * RG + RG / 2];
+    const cost = new Float32Array(W * H).fill(-1);
+    const costOf = (k) => {
+      if (cost[k] >= 0) return cost[k];
+      const [x, y] = ctr(k);
+      if (Math.hypot(x - A[0], y - A[1]) + Math.hypot(x - B[0], y - B[1]) > maxLen + 2 * RG) return (cost[k] = Infinity); // too far round
+      const c = Math.hypot(x - A[0], y - A[1]) < endTol || Math.hypot(x - B[0], y - B[1]) < endTol ? 1 : pxCost(Math.min(gw - 1, Math.floor(x)), Math.min(gh - 1, Math.floor(y)));
+      return (cost[k] = c);
+    };
+    const gx = goal % W, gy = Math.floor(goal / W);
+    const h = (k) => Math.hypot((k % W) - gx, Math.floor(k / W) - gy);
+    const g = new Float32Array(W * H).fill(Infinity), from = new Int32Array(W * H).fill(-1);
+    // Binary heap of cells keyed by f = g + h.
+    const hk = [], hv = [];
+    const push = (k, f) => { hk.push(k); hv.push(f); let i = hk.length - 1; while (i > 0) { const q = (i - 1) >> 1; if (hv[q] <= f) break; hk[i] = hk[q]; hv[i] = hv[q]; i = q; } hk[i] = k; hv[i] = f; };
+    const pop = () => { const top = hk[0], lk = hk.pop(), lv = hv.pop(), n = hk.length; if (n) { let i = 0; for (;;) { const l = 2 * i + 1, r = l + 1; let m = i, mv = lv; if (l < n && hv[l] < mv) { m = l; mv = hv[l]; } if (r < n && hv[r] < mv) m = r; if (m === i) break; hk[i] = hk[m]; hv[i] = hv[m]; i = m; } hk[i] = lk; hv[i] = lv; } return top; };
+    g[start] = 0; push(start, h(start));
+    let found = false;
+    while (hk.length) {
+      const fk = hv[0], k = pop();
+      if (k === goal) { found = true; break; }
+      const x = k % W, y = (k - x) / W, gk = g[k];
+      if (fk - h(k) > gk + 1e-6) continue; // stale entry
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        if (!dx && !dy) continue;
+        const X = x + dx, Y = y + dy; if (X < 0 || Y < 0 || X >= W || Y >= H) continue;
+        const kk = Y * W + X, c = kk === goal ? 1 : costOf(kk);
         if (c === Infinity) continue;
-        const nd = dcur + w * c;
-        if (nd < dist[kk]) { dist[kk] = nd; from[kk] = k; push([nd, kk]); }
+        const nd = gk + (dx && dy ? Math.SQRT2 : 1) * c;
+        if (nd < g[kk]) { g[kk] = nd; from[kk] = k; push(kk, nd + h(kk)); }
       }
     }
-    if (dist[goal] === Infinity || dist[goal] > maxCost) return null;
+    if (!found) return null;
     const cells = [];
     for (let k = goal; k !== -1; k = from[k]) cells.push(k);
     cells.reverse();
-    // Shortcut: keep only turning points the straight line can't skip.
-    const pts = cells.map((k) => [((k % GW) * G + G / 2) * cell, (Math.floor(k / GW) * G + G / 2) * cell]);
-    pts[0] = a; pts[pts.length - 1] = b;
-    const clear = (p, q) => {
-      const n = Math.ceil(Math.hypot(q[0] - p[0], q[1] - p[1]) / (G * cell * 0.5)) || 1;
-      for (let i = 0; i <= n; i++) { const gx = Math.floor((p[0] + ((q[0] - p[0]) * i) / n) / cell / G), gy = Math.floor((p[1] + ((q[1] - p[1]) * i) / n) / cell / G); if (gx === ax && gy === ay || gx === bx && gy === by) continue; if (cellCost(gx, gy) > 1) return false; }
-      return true;
-    };
-    const out = [pts[0]];
+    const pts = cells.map(ctr), cc = cells.map((k) => (k === start || k === goal ? 1 : costOf(k)));
+    pts[0] = A; pts[pts.length - 1] = B;
+    // A shortcut may not cross anything costlier than the cells it skips.
+    const out = [A];
     let i = 0;
-    while (i < pts.length - 1) { let j = pts.length - 1; while (j > i + 1 && !clear(pts[i], pts[j])) j--; out.push(pts[j]); i = j; }
+    while (i < pts.length - 1) {
+      const m = [];
+      for (let k = i, v = 1; k < pts.length; k++) m[k] = v = Math.max(v, cc[k]);
+      let j = pts.length - 1;
+      while (j > i + 1 && !hiddenLine(pts[i], pts[j], A, B, m[j])) j--;
+      out.push(pts[j]); i = j;
+    }
     let len = 0; for (let k = 1; k < out.length; k++) len += Math.hypot(out[k][0] - out[k - 1][0], out[k][1] - out[k - 1][1]);
-    return len <= o.branchMax ? out : null;
+    return len <= maxLen ? out.map((q) => [q[0] * cell, q[1] * cell]) : null;
   };
   const penPx = () => (plan.pen ? [plan.pen[0] / cell, plan.pen[1] / cell] : [gw / 2, gh / 2]);
   const stops = [];
@@ -1274,6 +1334,7 @@ export function digitize(image, options = {}) {
     newStop(patch.rgb, "border", "tackdown");
     plan.ownArea = (x, y) => patch.ids[y * gw + x] === 0;
     sewZigzag(plan, patch.centerline, 1.0, 2.5);
+    plan.layLabel = 255; // never travelled over
     sewSatinShape(patch.comp, patch.ids, patch.dist, true);
   }
 
@@ -1327,7 +1388,8 @@ export function digitize(image, options = {}) {
   function sewShape(c) {
     plan.ownArea = null;
     plan.tag = c.id;
-    if (c.type === "run") { sewRun(plan, skeletonPath(c, ids, gw, penPx()), o.runStitch, o.bean); return; }
+    plan.layLabel = c.label + 1;
+    if (c.type === "run") { plan.laying = true; sewRun(plan, skeletonPath(c, ids, gw, penPx()), o.runStitch, o.bean); plan.laying = false; return; }
     if (c.type === "satin") { plan.ownArea = (x, y) => ids[y * gw + x] === c.id; sewSatinShape(c, ids, dist, o.underlay); return; }
     const inside = inFill(c);
     plan.ownArea = (x, y) => inside(x + 0.5, y + 0.5);
@@ -1353,7 +1415,9 @@ export function digitize(image, options = {}) {
     const sp = o.fillSpacing / cell;
     const sc = scanRows(inside, box, angle, sp);
     extend(sc.rows);
+    plan.laying = true;
     sewChains(plan, chainRuns(sc.rows, penPx(), sc.toXY, 3 * sp + 1 / cell), sc, "fill");
+    plan.laying = false;
   }
 
   // Satin, section by section, each following the local stroke direction.
@@ -1406,7 +1470,9 @@ export function digitize(image, options = {}) {
       }
       const sc = scanRows(inSec(k), secBox[k], across, sp);
       extend(sc.rows);
+      plan.laying = true;
       sewChains(plan, chainRuns(sc.rows, penPx(), sc.toXY, 3 * sp + 0.8 / cell), sc, "satin");
+      plan.laying = false;
     }
   }
 
@@ -1427,7 +1493,7 @@ export function digitize(image, options = {}) {
   design.timeMs = Date.now() - t0;
   // Benchmark/debug: the working grid and shapes, so a checker can verify
   // where every stitch lands (ops then carry [.., shapeId, mode]).
-  if (o.trace) design.trace = { cell, gw, gh, ids, dist, blendA, blendB, comps: comps.map((c) => ({ label: c.label, type: c.type, area: c.area, widthMM: c.widthMM })), offsetX: -cx, offsetY: -cy };
+  if (o.trace) design.trace = { trims: plan.trimLog ?? [], cell, gw, gh, ids, dist, blendA, blendB, comps: comps.map((c) => ({ label: c.label, type: c.type, area: c.area, widthMM: c.widthMM })), offsetX: -cx, offsetY: -cy };
   return design;
 }
 

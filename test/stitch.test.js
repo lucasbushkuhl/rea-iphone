@@ -113,6 +113,21 @@ test("pro layering: background first, no hole under small details, underlap unde
   assert.ok(near(toMM(330 - 59, 200), 0.8), "background reaches under the orange disc's edge (underlap)");
 });
 
+test("pro pathing: short moves never travel over bare fabric", () => {
+  // Two 6 mm bars 2 mm apart (0.1 mm per pixel): the move between them
+  // can't be hidden, so it is a trim, not a run stitch across the gap.
+  const W = 340, H = 200, data = new Uint8ClampedArray(W * H * 4).fill(255);
+  for (let y = 25; y < 175; y++) for (const x0 of [70, 150]) for (let x = x0; x < x0 + 60; x++) { const o = (y * W + x) * 4; data[o] = 200; data[o + 1] = 30; data[o + 2] = 45; }
+  const d = digitize({ width: W, height: H, data }, { widthMM: 14 });
+  let prev = null, across = 0;
+  for (const [cmd, x, y] of d.ops) {
+    if (cmd === CMD.STITCH && prev) for (let k = 0; k <= 20; k++) if (Math.abs(prev[0] + ((x - prev[0]) * k) / 20) < 0.5) across++;
+    if (cmd === CMD.STITCH || cmd === CMD.JUMP) prev = [x, y];
+  }
+  assert.equal(across, 0, "no stitch crosses the middle of the gap");
+  assert.ok(d.stats.trims >= 2, `trims ${d.stats.trims}`);
+});
+
 test("pro pathing: hidden travel instead of trims, line art as running stitch", () => {
   const d = digitize(layeredImage(), { widthMM: 100 });
   assert.ok(d.stats.trims <= 8, `trims ${d.stats.trims}`);
