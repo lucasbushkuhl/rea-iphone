@@ -172,6 +172,37 @@ footer { margin-top: 22px; font-size: 13px; color: var(--muted); text-align: cen
       </div>
 
       <div class="panel">
+        <h2>Fill style</h2>
+        <div class="grid2">
+          <label class="field">Rows
+            <select id="fillStyle">
+              <option value="auto">Automatic (picked per shape)</option>
+              <option value="tatami">Straight tatami</option>
+              <option value="flow">Flow (follows the form, fur)</option>
+              <option value="contour">Contour (echoes the outline)</option>
+              <option value="radial">Radial (sunburst)</option>
+              <option value="gradient">Gradient (fades out)</option>
+            </select>
+          </label>
+          <label class="field">Needle pattern
+            <select id="fillPattern">
+              <option value="auto">Automatic</option>
+              <option value="tatami">Tatami (classic offset)</option>
+              <option value="random">Random (smoothest)</option>
+              <option value="lines">Fine diagonal lines</option>
+              <option value="zigzag">Zigzag</option>
+              <option value="diamond">Diamond</option>
+            </select>
+          </label>
+          <label class="field">Stitch angle
+            <select id="fillAngle"><option value="-1">Automatic (per shape)</option></select>
+          </label>
+        </div>
+        <label class="check"><input type="checkbox" id="feather" checked> Feathered edges where shaded fills meet (fur)</label>
+        <p class="note">Automatic works like a professional: flowing rows that follow fur and organic shapes, a sunburst on round shapes, straight tatami at an angle chosen per shape elsewhere, touching fills at different angles. The needle pattern is where the needle lands along the rows; random hides lines best on flowing fills.</p>
+      </div>
+
+      <div class="panel">
         <details>
           <summary>Stitch settings</summary>
           <div style="display:grid;gap:12px;margin-top:12px">

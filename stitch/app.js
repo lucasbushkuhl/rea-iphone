@@ -12,7 +12,8 @@ const store = {
 
 const NUMERIC = ["fillSpacing", "fillStitch", "satinSpacing", "satinMaxWidth", "pullComp", "underlap", "nestMax", "trimJumps", "minArea"];
 const PRESET_KEYS = ["fillSpacing", "fillStitch", "satinSpacing", "pullComp", "nestMax"];
-const CHECKS = ["removeBg", "removeHoles", "underlay", "ties", "blend", "patch", "cutLine", "baste", "applique", "stipple"];
+const CHECKS = ["removeBg", "removeHoles", "underlay", "ties", "blend", "patch", "cutLine", "baste", "applique", "stipple", "feather"];
+const SELECTS = ["fillStyle", "fillPattern", "fillAngle"];
 // Sewing fields (mm) of common hoops.
 const HOOPS = [["4 × 4 in (100 × 100)", 100, 100], ["5 × 7 in (130 × 180)", 130, 180], ["6 × 10 in (160 × 260)", 160, 260], ["8 × 8 in (200 × 200)", 200, 200], ["8 × 12 in (200 × 300)", 200, 300], ["Cap front, flat hat hoop (76 × 51)", 76, 51], ["Jacket back (360 × 350)", 360, 350]];
 const FABRIC_COLORS = [["White", "#f7f7f4"], ["Heather gray", "#b9bcc2"], ["Black", "#1b1c1f"], ["Navy", "#1f2a44"], ["Red", "#a8212c"], ["Khaki", "#c8b48a"], ["Forest", "#2f4a36"]];
@@ -71,6 +72,10 @@ function options() {
   o.ties = $("ties").checked;
   o.blend = $("blend").checked;
   o.fabric = $("material").value;
+  o.fillStyle = $("fillStyle").value;
+  o.fillPattern = $("fillPattern").value;
+  o.fillAngle = +$("fillAngle").value;
+  o.feather = $("feather").checked;
   o.patch = $("patch").checked;
   o.cutLine = $("cutLine").checked;
   o.patchColor = hexToRgb($("patchColor").value);
@@ -174,6 +179,7 @@ for (const s of SAMPLES) {
 // ---------- settings ----------
 for (let n = 1; n <= 15; n++) $("colors").append(new Option(`${n} color${n > 1 ? "s" : ""}`, n));
 for (const [k, m] of Object.entries(MATERIALS)) $("material").append(new Option(m.label, k));
+for (let a = 0; a < 180; a += 15) $("fillAngle").append(new Option(`${a}°`, a));
 HOOPS.forEach(([n], i) => $("hoop").append(new Option(n, i)));
 $("hoop").value = store.get("hoop", 1);
 $("hoop").onchange = () => { store.set("hoop", +$("hoop").value); if (state.design) updateAll(); };
@@ -193,6 +199,7 @@ function applyDefaults() {
   for (const k of NUMERIC) $(k).value = k === "trimJumps" ? 3 : DEFAULTS[k];
   $("underlay").checked = true; $("ties").checked = true; $("blend").checked = true;
   $("patch").checked = false; $("cutLine").checked = false; $("applique").checked = false; $("stipple").checked = false;
+  $("fillStyle").value = DEFAULTS.fillStyle; $("fillPattern").value = DEFAULTS.fillPattern; $("fillAngle").value = DEFAULTS.fillAngle; $("feather").checked = DEFAULTS.feather;
   $("material").value = DEFAULTS.fabric;
   applyMaterial();
 }
@@ -202,6 +209,7 @@ if (saved) {
   if (saved.material && MATERIALS[saved.material]) { $("material").value = saved.material; materialTip(); }
   for (const k of NUMERIC) if (saved[k] != null) $(k).value = num(k, saved[k]);
   for (const k of CHECKS) if (saved[k] != null) $(k).checked = !!saved[k];
+  for (const k of SELECTS) if (saved[k] != null && $(k).querySelector(`option[value="${saved[k]}"]`)) $(k).value = saved[k];
   if (saved.width) $("width").value = $("widthR").value = num("width", saved.width);
   if (saved.colors != null && $("colors").querySelector(`option[value="${+saved.colors}"]`)) $("colors").value = +saved.colors;
   if (saved.needles != null && $("needles").querySelector(`option[value="${+saved.needles}"]`)) $("needles").value = +saved.needles;
@@ -212,6 +220,7 @@ function saveSettings() {
   const s = { width: num("width"), colors: +$("colors").value, needles: +$("needles").value, material: $("material").value, patchColor: $("patchColor").value };
   for (const k of NUMERIC) s[k] = num(k);
   for (const k of CHECKS) s[k] = $(k).checked;
+  for (const k of SELECTS) s[k] = $(k).value;
   store.set("settings", s);
 }
 $("widthR").oninput = () => { $("width").value = $("widthR").value; noteHeight(); saveSettings(); redigitize(350); };
@@ -222,6 +231,7 @@ $("needles").addEventListener("change", () => { saveSettings(); redigitize(); })
 for (const k of CHECKS) $(k).addEventListener("change", () => { syncChecks(); saveSettings(); redigitize(); });
 $("material").addEventListener("change", () => { applyMaterial(); saveSettings(); redigitize(); });
 $("patchColor").addEventListener("change", () => { saveSettings(); redigitize(); });
+for (const k of SELECTS) $(k).addEventListener("change", () => { saveSettings(); redigitize(); });
 $("reset").onclick = () => { applyDefaults(); syncChecks(); saveSettings(); redigitize(); };
 $("name").oninput = () => { state.name = $("name").value.replace(/[^A-Za-z0-9 _-]/g, "").slice(0, 16) || "design"; };
 

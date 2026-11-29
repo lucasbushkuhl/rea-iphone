@@ -46,6 +46,10 @@ export const DEFAULTS = Object.freeze({
   underlap: 1.0,           // mm a lower layer extends under the shapes sewn on top of it
   layerUnder: 40,          // mm²: smaller details sit on an uncut background (no hole)
   blend: true,             // shaded areas become two overlapping fills with graded density
+  fillStyle: "auto",       // auto | tatami | flow | contour | radial | gradient (auto: picked per shape)
+  fillPattern: "auto",     // auto | tatami | random | lines | zigzag | diamond (auto: random on flowing fills, tatami elsewhere)
+  fillAngle: -1,           // degrees for straight fills; -1 = picked per shape
+  feather: true,           // feathered (fur-like) edges where two shaded fills meet
   ties: true,
   tieLength: 0.7,          // mm per tie stitch
   nestMax: 3,              // mm: shorter moves between shapes are sewn, not trimmed
@@ -1080,6 +1084,13 @@ class Plan {
   }
   stitch(p) {
     if (this.pen && Math.hypot(p[0] - this.pen[0], p[1] - this.pen[1]) < 0.05) return;
+    // After a plain jump (no tie-in) the first stitch stays short, so the
+    // thread locks in before a long stitch pulls on it.
+    if (this.lockIn) {
+      this.lockIn = false;
+      const d = Math.hypot(p[0] - this.pen[0], p[1] - this.pen[1]);
+      if (d > 1.2) this.push(CMD.STITCH, [this.pen[0] + (p[0] - this.pen[0]) / d, this.pen[1] + (p[1] - this.pen[1]) / d]);
+    }
     this.push(CMD.STITCH, p);
   }
   // Short forward-and-back stitches that knot the thread.
@@ -1130,6 +1141,7 @@ class Plan {
       // A connector this short reads as part of the lettering, and a trim
       // there would leave two tails and two tie knots instead.
       this.push(CMD.JUMP, p);
+      this.lockIn = !!this.o.ties;
       return;
     }
     if (this.o.trace) (this.trimLog ??= []).push({ shape: this.tag, from: this.pen, to: p, d, entry: entering });
@@ -1230,13 +1242,478 @@ function sewChains_(plan, chains, scan, kind) {
       // (as measured on professional files), so no lines show in the fill.
       const ph = kind === "underlay" ? 0 : (((row * 0.625) % 1) + 1) % 1;
       const lo = Math.min(ua, ub), hi = Math.max(ua, ub);
-      const pts = [];
-      for (let m = Math.ceil(lo / L - ph); (m + ph) * L < hi; m++) { const u = (m + ph) * L; if (u - lo > minGap && hi - u > minGap) pts.push(u); }
+      let pts = [];
+      if (kind === "fill" && plan.pattern && plan.pattern !== "tatami") pts = patternPoints(lo, hi, row, L, plan.pattern, minGap);
+      else for (let m = Math.ceil(lo / L - ph); (m + ph) * L < hi; m++) { const u = (m + ph) * L; if (u - lo > minGap && hi - u > minGap) pts.push(u); }
       if (dir < 0) pts.reverse();
       for (const u of pts) plan.stitch(plan.mm(scan.toXY(u, v)));
       plan.stitch(plan.mm(scan.toXY(ub, v)));
     });
   }
+}
+
+// ---------- fill patterns and curved fills ----------
+// Fill styles a professional picks per shape: straight tatami at an angle
+// chosen for the shape; flow (curved rows that follow the shape's form, as a
+// curved fill does); contour (rows echo the outline inward); radial (rows
+// fan out from the center, a sunburst); gradient (rows open up across the
+// shape, from full cover to light). Patterns are where the needle lands
+// along the rows: the classic offset tatami, random (no lines at all),
+// lines, zigzag and diamond textures.
+export const FILL_STYLES = ["auto", "tatami", "flow", "contour", "radial", "gradient"];
+export const FILL_PATTERNS = ["tatami", "random", "lines", "zigzag", "diamond"];
+
+const hash01 = (n) => { let x = Math.imul(n | 0, 0x9e3779b1); x ^= x >>> 15; x = Math.imul(x, 0x85ebca77); x ^= x >>> 13; return (x >>> 0) / 4294967296; };
+
+// Needle points along one row, between lo and hi (row units), as the fill
+// pattern places them, at least minGap from both ends and from each other.
+function patternPoints(lo, hi, row, L, pattern, minGap) {
+  const raw = [];
+  const family = (ph) => { for (let m = Math.ceil(lo / L - ph) - 1; (m + ph) * L < hi + L; m++) raw.push((m + ph) * L); };
+  const frac = (v) => ((v % 1) + 1) % 1;
+  switch (pattern) {
+    case "random": { // each row and stitch shifted at random: the smoothest look, no lines
+      const ph = hash01(row * 7919 + 13);
+      for (let m = Math.ceil(lo / L - ph) - 1; (m + ph) * L < hi + L; m++) raw.push((m + ph + 0.18 * (2 * hash01(row * 104729 + m * 31 + 7) - 1)) * L);
+      break;
+    }
+    case "lines": family(frac(row * 0.1)); break; // needle points step a tenth per row: fine diagonal lines
+    case "zigzag": { const t = frac(row / 24); family(0.7 * (t < 0.5 ? 2 * t : 2 - 2 * t)); break; } // chevrons
+    case "diamond": { const a = frac(row * 0.07); family(a); family(frac(-a)); break; } // two crossing families: a diamond lattice
+    default: family(frac(row * 0.625)); // classic tatami: each row 5/8 of a stitch on, no lines show
+  }
+  raw.sort((a, b) => a - b);
+  const out = [];
+  for (const u of raw) if (u - lo > minGap && hi - u > minGap && (!out.length || u - out[out.length - 1] > minGap * 0.75)) out.push(u);
+  return out;
+}
+
+// Exact Euclidean distance (px) from each mask pixel to the nearest pixel
+// outside the mask (Felzenszwalb-Huttenlocher), for contour rows.
+function edt(mask, w, h) {
+  const n = Math.max(w, h), f = new Float64Array(n), dd = new Float64Array(n), v = new Int32Array(n), z = new Float64Array(n + 1);
+  const D = new Float64Array(w * h);
+  for (let i = 0; i < w * h; i++) D[i] = mask[i] ? 1e12 : 0;
+  const dt = (len) => {
+    let k = 0; v[0] = 0; z[0] = -Infinity; z[1] = Infinity;
+    for (let q = 1; q < len; q++) {
+      let s = (f[q] + q * q - (f[v[k]] + v[k] * v[k])) / (2 * q - 2 * v[k]);
+      while (s <= z[k]) { k--; s = (f[q] + q * q - (f[v[k]] + v[k] * v[k])) / (2 * q - 2 * v[k]); }
+      k++; v[k] = q; z[k] = s; z[k + 1] = Infinity;
+    }
+    k = 0;
+    for (let q = 0; q < len; q++) { while (z[k + 1] < q) k++; dd[q] = (q - v[k]) ** 2 + f[v[k]]; }
+  };
+  for (let x = 0; x < w; x++) { for (let y = 0; y < h; y++) f[y] = D[y * w + x]; dt(h); for (let y = 0; y < h; y++) D[y * w + x] = dd[y]; }
+  for (let y = 0; y < h; y++) { for (let x = 0; x < w; x++) f[x] = D[y * w + x]; dt(w); for (let x = 0; x < w; x++) D[y * w + x] = Math.sqrt(dd[x]); }
+  return D;
+}
+
+// Iso-lines of phi at the levels (k + 0.5) * sp, inside the mask (marching
+// squares over pixel centers, cells with all four corners inside), linked
+// into polylines. Returns [{ k, pts: [[x, y], ...], closed }] in pixel
+// coordinates offset by (ox, oy).
+function isoLines(phi, mask, w, h, sp, ox, oy) {
+  const levels = new Map();
+  const edgeKey = (x, y, vert) => 2 * (y * w + x) + (vert ? 1 : 0);
+  for (let y = 0; y < h - 1; y++) for (let x = 0; x < w - 1; x++) {
+    const i = y * w + x;
+    if (!mask[i] || !mask[i + 1] || !mask[i + w] || !mask[i + w + 1]) continue;
+    const a = phi[i], b = phi[i + 1], c = phi[i + w + 1], d = phi[i + w];
+    const lo = Math.min(a, b, c, d), hi = Math.max(a, b, c, d);
+    for (let k = Math.ceil(lo / sp - 0.5); (k + 0.5) * sp <= hi; k++) {
+      const L = (k + 0.5) * sp;
+      if (L < lo) continue;
+      const idx = (a >= L ? 1 : 0) | (b >= L ? 2 : 0) | (c >= L ? 4 : 0) | (d >= L ? 8 : 0);
+      if (idx === 0 || idx === 15) continue;
+      const P = {
+        T: () => [edgeKey(x, y, 0), x + (L - a) / (b - a), y],
+        R: () => [edgeKey(x + 1, y, 1), x + 1, y + (L - b) / (c - b)],
+        B: () => [edgeKey(x, y + 1, 0), x + (L - d) / (c - d), y + 1],
+        Lf: () => [edgeKey(x, y, 1), x, y + (L - a) / (d - a)],
+      };
+      const center = (a + b + c + d) / 4 >= L;
+      const pairs = {
+        1: [["Lf", "T"]], 2: [["T", "R"]], 3: [["Lf", "R"]], 4: [["R", "B"]],
+        5: center ? [["T", "R"], ["B", "Lf"]] : [["Lf", "T"], ["R", "B"]],
+        6: [["T", "B"]], 7: [["Lf", "B"]], 8: [["B", "Lf"]], 9: [["T", "B"]],
+        10: center ? [["Lf", "T"], ["R", "B"]] : [["T", "R"], ["B", "Lf"]],
+        11: [["R", "B"]], 12: [["Lf", "R"]], 13: [["T", "R"]], 14: [["Lf", "T"]],
+      }[idx];
+      let lv = levels.get(k);
+      if (!lv) levels.set(k, (lv = []));
+      for (const [e1, e2] of pairs) lv.push([P[e1](), P[e2]()]);
+    }
+  }
+  const out = [];
+  for (const [k, segs] of levels) {
+    const at = new Map();
+    segs.forEach((s, j) => { for (const e of s) { const l = at.get(e[0]); if (l) l.push(j); else at.set(e[0], [j]); } });
+    const used = new Uint8Array(segs.length);
+    const walk = (j, fromKey) => {
+      const pts = [];
+      let key = fromKey;
+      for (;;) {
+        used[j] = 1;
+        const s = segs[j], [e0, e1] = s[0][0] === key ? [s[0], s[1]] : [s[1], s[0]];
+        if (!pts.length) pts.push([e0[1] + ox + 0.5, e0[2] + oy + 0.5]);
+        pts.push([e1[1] + ox + 0.5, e1[2] + oy + 0.5]);
+        key = e1[0];
+        const nx = (at.get(key) ?? []).find((q) => !used[q]);
+        if (nx === undefined) return { pts, end: key };
+        j = nx;
+      }
+    };
+    // Open lines first (from an end), then closed loops.
+    for (let j = 0; j < segs.length; j++) {
+      if (used[j]) continue;
+      const s = segs[j], end = s.find((e) => at.get(e[0]).length === 1);
+      if (!end) continue;
+      const { pts } = walk(j, end[0]);
+      out.push({ k, pts: simplify(pts, 0.25), closed: false });
+    }
+    for (let j = 0; j < segs.length; j++) {
+      if (used[j]) continue;
+      const start = segs[j][0][0], { pts, end } = walk(j, start);
+      // A loop is simplified as two halves (its two ends are one point).
+      let f = 0, fd = -1; pts.forEach((q, i) => { const d = Math.hypot(q[0] - pts[0][0], q[1] - pts[0][1]); if (d > fd) { fd = d; f = i; } });
+      out.push({ k, pts: f > 0 ? [...simplify(pts.slice(0, f + 1), 0.25), ...simplify(pts.slice(f), 0.25).slice(1)] : pts, closed: end === start });
+    }
+  }
+  return out;
+}
+
+// Ramer-Douglas-Peucker: drops points within eps (px) of the line.
+function simplify(pts, eps) {
+  if (pts.length < 3) return pts;
+  const keep = new Uint8Array(pts.length); keep[0] = keep[pts.length - 1] = 1;
+  const st = [[0, pts.length - 1]];
+  while (st.length) {
+    const [i, j] = st.pop();
+    const [ax, ay] = pts[i], [bx, by] = pts[j], L = Math.hypot(bx - ax, by - ay) || 1;
+    let bd = -1, bk = -1;
+    for (let k = i + 1; k < j; k++) { const d = Math.abs((bx - ax) * (ay - pts[k][1]) - (ax - pts[k][0]) * (by - ay)) / L; if (d > bd) { bd = d; bk = k; } }
+    if (bd > eps) { keep[bk] = 1; st.push([i, bk], [bk, j]); }
+  }
+  return pts.filter((_, k) => keep[k]);
+}
+
+const plen = (pts) => { let s = 0; for (let k = 1; k < pts.length; k++) s += Math.hypot(pts[k][0] - pts[k - 1][0], pts[k][1] - pts[k - 1][1]); return s; };
+
+// Orders curved rows into chains that sew back and forth across
+// neighboring rows (like chainRuns for straight rows): a chain starts at a
+// row with no unsewn neighbor on one side, nearest the needle, and steps to
+// the next row over while its end is within maxConnect.
+function chainPolys(rows, pen, maxConnect, sp) {
+  const cs = 2 * sp, grid = new Map();
+  rows.forEach((r, j) => {
+    r.used = false; r.nb = new Set();
+    const pts = r.pts;
+    for (let k = 0; k < pts.length; k++) {
+      const a = pts[k], b = pts[k + 1] ?? a, n = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / sp));
+      for (let t = 0; t < n; t++) { const x = a[0] + ((b[0] - a[0]) * t) / n, y = a[1] + ((b[1] - a[1]) * t) / n, key = Math.floor(x / cs) * 100003 + Math.floor(y / cs); const l = grid.get(key); if (!l) grid.set(key, new Set([j])); else l.add(j); }
+    }
+  });
+  for (const [key, set] of grid) {
+    const gx = Math.round(key / 100003), gy = key - gx * 100003;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const o = grid.get((gx + dx) * 100003 + gy + dy); if (!o) continue;
+      for (const a of set) for (const b of o) if (Math.abs(rows[a].k - rows[b].k) === 1) { rows[a].nb.add(b); rows[b].nb.add(a); }
+    }
+  }
+  const free = (r, dir) => [...r.nb].filter((q) => !rows[q].used && rows[q].k === r.k + dir);
+  const nearestOn = (r, p) => {
+    if (!r.closed) { const a = r.pts[0], b = r.pts[r.pts.length - 1]; const da = Math.hypot(a[0] - p[0], a[1] - p[1]), db = Math.hypot(b[0] - p[0], b[1] - p[1]); return da <= db ? { d: da, at: 0 } : { d: db, at: -1 }; }
+    let bd = Infinity, bi = 0; r.pts.forEach((q, i) => { const d = Math.hypot(q[0] - p[0], q[1] - p[1]); if (d < bd) { bd = d; bi = i; } }); return { d: bd, at: bi };
+  };
+  const orient = (r, at) => {
+    if (!r.closed) return at === 0 ? r.pts : r.pts.slice().reverse();
+    const p = r.pts.slice(0, -1); return [...p.slice(at), ...p.slice(0, at), p[at]];
+  };
+  const chains = [];
+  let left = rows.length;
+  while (left > 0) {
+    let best = null, bd = Infinity, bat = 0;
+    for (const r of rows) {
+      if (r.used) continue;
+      const edge = free(r, -1).length === 0 || free(r, 1).length === 0;
+      const { d, at } = nearestOn(r, pen);
+      const v = d + (edge ? 0 : 1e6);
+      if (v < bd) { bd = v; best = r; bat = at; }
+    }
+    const chain = [];
+    let cur = best, at = bat;
+    const dir = free(cur, 1).length ? 1 : -1;
+    for (;;) {
+      cur.used = true; left--;
+      const pts = orient(cur, at);
+      chain.push({ pts, row: cur.k, closed: cur.closed });
+      const end = pts[pts.length - 1];
+      let nb = null, nd = Infinity, nat = 0;
+      for (const q of free(cur, dir)) { const { d, at: a } = nearestOn(rows[q], end); if (d < nd) { nd = d; nb = rows[q]; nat = a; } }
+      if (!nb || nd > maxConnect) break;
+      cur = nb; at = nat;
+    }
+    pen = chain[chain.length - 1].pts.at(-1);
+    chains.push(chain);
+  }
+  return chains;
+}
+
+// Sews chains of curved rows (pixel polylines). Needle points follow the
+// fill pattern along each row's length; where a row bends, extra points
+// keep every stitch within 0.15 mm of the curve.
+function sewPolyChains(plan, chains, kind, pattern) {
+  plan.as(kind, () => {
+    const o = plan.o, cell = plan.cell;
+    const L = (kind === "underlay" ? o.underlayStitch : o.fillStitch) / cell, minGap = 0.8 / cell, tol = 0.15 / cell, minSt = 0.9 / cell;
+    for (const chain of chains) {
+      const first = chain[0].pts;
+      plan.moveTo(plan.mm(first[0]), plan.mm(first[Math.min(1, first.length - 1)]));
+      for (const { pts: P0, row } of chain) {
+        let pts = P0;
+        // Keep the turn onto a new row (see sewChains_): start a little along.
+        const S0 = plen(pts);
+        if (plan.pen && kind !== "underlay" && S0 > 0) {
+          const cum = [0]; for (let k = 1; k < pts.length; k++) cum.push(cum[k - 1] + Math.hypot(pts[k][0] - pts[k - 1][0], pts[k][1] - pts[k - 1][1]));
+          for (let t = 0; t <= S0 * 0.25; t += 0.05 / cell) {
+            const q = plan.mm(pointAt(pts, cum, t));
+            if (Math.hypot(q[0] - plan.pen[0], q[1] - plan.pen[1]) >= 0.42) { if (t > 0) pts = [pointAt(pts, cum, t), ...pts.slice(cum.findIndex((c) => c > t))]; break; }
+          }
+        }
+        const cum = [0]; for (let k = 1; k < pts.length; k++) cum.push(cum[k - 1] + Math.hypot(pts[k][0] - pts[k - 1][0], pts[k][1] - pts[k - 1][1]));
+        const S = cum[cum.length - 1];
+        // Long hop onto the row (radial: back toward the center) as stitches.
+        const st = plan.mm(pts[0]);
+        if (plan.pen && Math.hypot(st[0] - plan.pen[0], st[1] - plan.pen[1]) > o.fillStitch) plan.runTo(st, o.fillStitch * 0.8);
+        const us = [0, ...(kind === "underlay" ? patternPoints(0, S, 0, L, "tatami0", minGap) : patternPoints(0, S, row, L, pattern, minGap)), S];
+        // Refine where the chord leaves the curve.
+        const out = [0];
+        const refine = (ua, ub, depth) => {
+          if (depth < 6 && ub - ua > 2 * minSt) {
+            const A = pointAt(pts, cum, ua), B = pointAt(pts, cum, ub), Lc = Math.hypot(B[0] - A[0], B[1] - A[1]) || 1;
+            let bd = 0, bu = 0;
+            for (let k = 0; k < pts.length; k++) if (cum[k] > ua && cum[k] < ub) { const d = Math.abs((B[0] - A[0]) * (A[1] - pts[k][1]) - (A[0] - pts[k][0]) * (B[1] - A[1])) / Lc; if (d > bd) { bd = d; bu = cum[k]; } }
+            if (bd > tol) { const m = Math.min(ub - minSt, Math.max(ua + minSt, bu)); refine(ua, m, depth + 1); refine(m, ub, depth + 1); return; }
+          }
+          out.push(ub);
+        };
+        for (let k = 1; k < us.length; k++) refine(us[k - 1], us[k], 0);
+        for (const u of out) plan.stitch(plan.mm(pointAt(pts, cum, u)));
+      }
+    }
+  });
+}
+function pointAt(pts, cum, u) {
+  if (u <= 0) return pts[0];
+  let lo = 0, hi = cum.length - 1;
+  if (u >= cum[hi]) return pts[hi];
+  while (hi - lo > 1) { const m = (lo + hi) >> 1; if (cum[m] <= u) lo = m; else hi = m; }
+  const t = (u - cum[lo]) / (cum[hi] - cum[lo] || 1);
+  return [pts[lo][0] + (pts[hi][0] - pts[lo][0]) * t, pts[lo][1] + (pts[hi][1] - pts[lo][1]) * t];
+}
+
+// Extends (or, feathered, shortens) an open row's two ends along its own
+// direction: pull compensation, and fur-like feathered edges.
+function extendRow(pts, e0, e1) {
+  if (pts.length < 2) return pts;
+  const ext = (p, q, e) => { const d = Math.hypot(p[0] - q[0], p[1] - q[1]) || 1; return [p[0] + ((p[0] - q[0]) / d) * e, p[1] + ((p[1] - q[1]) / d) * e]; };
+  let P = pts.slice();
+  const trim = (arr, e) => { // shorten from the start by e
+    let left = e;
+    while (arr.length > 2) { const d = Math.hypot(arr[1][0] - arr[0][0], arr[1][1] - arr[0][1]); if (d > left) break; left -= d; arr.shift(); }
+    const d = Math.hypot(arr[1][0] - arr[0][0], arr[1][1] - arr[0][1]) || 1, t = Math.min(0.9, left / d);
+    arr[0] = [arr[0][0] + (arr[1][0] - arr[0][0]) * t, arr[0][1] + (arr[1][1] - arr[0][1]) * t];
+    return arr;
+  };
+  if (e0 >= 0) P[0] = ext(P[0], P[1], e0); else P = trim(P, -e0);
+  if (e1 >= 0) P[P.length - 1] = ext(P[P.length - 1], P[P.length - 2], e1); else P = trim(P.reverse(), -e1).reverse();
+  return P;
+}
+
+// Flow direction for a curved fill: which way the rows run at each point.
+// Two sources, as a digitizer reads them off the picture: the shape's own
+// edges (rows run along the edges, as a curved fill follows a tongue or a
+// collar) and the picture's texture inside the shape (rows run along the
+// fur, the way hair lies: across the picture's light-to-dark changes,
+// smoothed over a couple of millimeters), with the shape's long axis as a
+// light default where neither says much. Returned as doubled-angle row
+// normals on a coarse grid (lines have no sign), for streamRows.
+function flowField(mask, w, h, D, ox, oy, cell, axis, elong, lum, gw) {
+  const G = Math.max(2, Math.round(0.4 / cell)), cw = Math.ceil(w / G), ch = Math.ceil(h / G);
+  const C = new Float64Array(cw * ch), S = new Float64Array(cw * ch), W = new Float64Array(cw * ch);
+  const Ci = new Float64Array(cw * ch), Si = new Float64Array(cw * ch), Ti = new Float64Array(cw * ch);
+  const band = 1.2 / cell;
+  let trSum = 0, trN = 0;
+  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+    const i = y * w + x; if (!mask[i]) continue;
+    const ci = Math.floor(y / G) * cw + Math.floor(x / G);
+    if (D[i] <= band) {
+      const gx = D[i + 1] - D[i - 1], gy = D[i + w] - D[i - w];
+      if (Math.hypot(gx, gy) >= 0.5) { const a = Math.atan2(gy, gx); C[ci] += Math.cos(2 * a); S[ci] += Math.sin(2 * a); W[ci] += 1; }
+    }
+    if (lum) {
+      const X = x + ox, Y = y + oy, g = Y * gw + X;
+      if (X < 1 || Y < 1 || X >= gw - 1 || Y * gw + X + gw >= lum.length) continue;
+      const gx = lum[g + 1] - lum[g - 1] + 0.5 * (lum[g + 1 - gw] - lum[g - 1 - gw] + lum[g + 1 + gw] - lum[g - 1 + gw]);
+      const gy = lum[g + gw] - lum[g - gw] + 0.5 * (lum[g + gw - 1] - lum[g - gw - 1] + lum[g + gw + 1] - lum[g - gw + 1]);
+      const xx = gx * gx, yy = gy * gy, xy = gx * gy;
+      Ci[ci] += xx - yy; Si[ci] += 2 * xy; Ti[ci] += xx + yy; trSum += xx + yy; trN++;
+    }
+  }
+  const sig = 2 / (G * cell), R = Math.ceil(2.5 * sig), ker = []; for (let k = -R; k <= R; k++) ker.push(Math.exp(-(k * k) / (2 * sig * sig)));
+  const blur = (A) => {
+    const T = new Float64Array(cw * ch), U = new Float64Array(cw * ch);
+    for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) { let s = 0; for (let k = -R; k <= R; k++) { const X = x + k; if (X >= 0 && X < cw) s += A[y * cw + X] * ker[k + R]; } T[y * cw + x] = s; }
+    for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) { let s = 0; for (let k = -R; k <= R; k++) { const Y = y + k; if (Y >= 0 && Y < ch) s += T[Y * cw + x] * ker[k + R]; } U[y * cw + x] = s; }
+    return U;
+  };
+  const Cb = blur(C), Sb = blur(S), Wb = blur(W);
+  const k = trN ? trN / Math.max(1e-9, trSum) : 0; // texture energy, scaled to about one per pixel
+  const Cib = blur(Ci), Sib = blur(Si), Tib = blur(Ti);
+  const pa = 2 * (axis + Math.PI / 2), prior = elong > 1.3 ? 0.3 : 0.1;
+  const FC = new Float64Array(cw * ch), FS = new Float64Array(cw * ch);
+  for (let i = 0; i < cw * ch; i++) {
+    const wt = Wb[i] + k * Tib[i];
+    const c = (wt > 1e-9 ? (Cb[i] + k * Cib[i]) / wt : 0) + prior * Math.cos(pa), s = (wt > 1e-9 ? (Sb[i] + k * Sib[i]) / wt : 0) + prior * Math.sin(pa);
+    const m = Math.hypot(c, s) || 1; FC[i] = c / m; FS[i] = s / m;
+  }
+  return { G, cw, ch, FC, FS };
+}
+
+// Rows that follow the flow: evenly spaced streamlines (Jobard and Lefer)
+// traced along the field, one row spacing apart. A row stops at the
+// shape's edge or where it runs into a neighbor (rows that converge end
+// there, as short rows do in a curved fill), and new rows start wherever a
+// gap of a full spacing opens. Points are in grid pixels (offset ox, oy);
+// each row notes whether each end is at the edge (for pull compensation).
+function streamRows(mask, w, h, F, sp, ox, oy) {
+  const { G, cw, FC, FS } = F, ch = F.ch;
+  const inM = (x, y) => x >= 0 && y >= 0 && x < w && y < h && mask[Math.floor(y) * w + Math.floor(x)] === 1;
+  const dirAt = (x, y) => {
+    const fx = Math.min(cw - 1, Math.max(0, x / G - 0.5)), fy = Math.min(ch - 1, Math.max(0, y / G - 0.5));
+    const x0 = Math.floor(fx), y0 = Math.floor(fy), x1 = Math.min(cw - 1, x0 + 1), y1 = Math.min(ch - 1, y0 + 1), tx = fx - x0, ty = fy - y0;
+    const L = (A) => (A[y0 * cw + x0] * (1 - tx) + A[y0 * cw + x1] * tx) * (1 - ty) + (A[y1 * cw + x0] * (1 - tx) + A[y1 * cw + x1] * tx) * ty;
+    const a = Math.atan2(L(FS), L(FC)) / 2; // row normal
+    return [-Math.sin(a), Math.cos(a)]; // row direction
+  };
+  const dsep = 1.1 * sp, dtest = 0.5 * dsep, cs = dsep, grid = new Map();
+  const key = (x, y) => Math.floor(x / cs) * 65536 + Math.floor(y / cs);
+  const near = (x, y, d, self, selfFrom) => {
+    const gx = Math.floor(x / cs), gy = Math.floor(y / cs);
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const l = grid.get((gx + dx) * 65536 + gy + dy); if (!l) continue;
+      for (const p of l) { if (p[2] === self && p[3] > selfFrom) continue; if ((p[0] - x) ** 2 + (p[1] - y) ** 2 < d * d) return true; }
+    }
+    return false;
+  };
+  const nearest = (x, y) => {
+    let bd = cs * cs; const gx = Math.floor(x / cs), gy = Math.floor(y / cs);
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) for (const p of grid.get((gx + dx) * 65536 + gy + dy) ?? []) bd = Math.min(bd, (p[0] - x) ** 2 + (p[1] - y) ** 2);
+    return Math.sqrt(bd);
+  };
+  const add = (x, y, id, n) => { const k2 = key(x, y); const l = grid.get(k2); const p = [x, y, id, n]; if (l) l.push(p); else grid.set(k2, [p]); };
+  const step = 0.8, maxN = 40000;
+  const rows = [];
+  const trace = (sx, sy, id) => {
+    const half = (sgn) => {
+      const pts = [];
+      let x = sx, y = sy, [px, py] = dirAt(sx, sy); px *= sgn; py *= sgn;
+      let edge = false;
+      for (;;) {
+        let [dx, dy] = dirAt(x, y); if (dx * px + dy * py < 0) { dx = -dx; dy = -dy; }
+        let [ex, ey] = dirAt(x + dx * step * 0.5, y + dy * step * 0.5); if (ex * dx + ey * dy < 0) { ex = -ex; ey = -ey; }
+        const nx = x + ex * step, ny = y + ey * step;
+        if (!inM(nx, ny)) { edge = true; break; }
+        // Running into another row (or back into this one, a loop) ends it.
+        if (near(nx, ny, dtest, id, -1e9)) break;
+        x = nx; y = ny; px = ex; py = ey; pts.push([x, y]);
+        if (pts.length > maxN) break;
+        // Closed back on its own start.
+        if (pts.length > 20 && Math.hypot(x - sx, y - sy) < dtest) break;
+      }
+      return { pts, edge };
+    };
+    const a = half(-1), b = half(1);
+    const pts = [...a.pts.reverse(), [sx, sy], ...b.pts];
+    return { pts, e0: a.edge, e1: b.edge };
+  };
+  // A seed is good where nothing is within a spacing.
+  const ok = (x, y) => inM(x, y) && !near(x, y, dsep * 0.98, -3, 0);
+  const queue = [];
+  const place = (sx, sy) => {
+    const id = rows.length;
+    const r = trace(sx, sy, id);
+    if (r.pts.length < 2) { add(sx, sy, -5, 0); return; }
+    r.pts.forEach((p, n) => add(p[0], p[1], id, n));
+    rows.push(r); queue.push(id);
+  };
+  // Seed from the middle (farthest from the edges) first.
+  const order = [];
+  for (let y = 0; y < h; y += 2) for (let x = 0; x < w; x += 2) if (mask[y * w + x]) order.push([x + 0.5, y + 0.5]);
+  let qi = 0, oi = 0;
+  const S0 = order.length ? order[order.length >> 1] : null;
+  if (S0) place(S0[0], S0[1]);
+  while (qi < queue.length || oi < order.length) {
+    if (qi < queue.length) {
+      const r = rows[queue[qi++]];
+      for (let k = 0; k < r.pts.length; k += 2) {
+        const a = r.pts[Math.max(0, k - 1)], b = r.pts[Math.min(r.pts.length - 1, k + 1)], L = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
+        const nx = -(b[1] - a[1]) / L, ny = (b[0] - a[0]) / L, [x, y] = r.pts[k];
+        for (const sgn of [1, -1]) {
+          const sx = x + sgn * nx * dsep, sy = y + sgn * ny * dsep;
+          if (!inM(sx, sy)) continue;
+          const d1 = nearest(sx, sy);
+          if (d1 >= 0.98 * dsep) { place(sx, sy); continue; }
+          // A gap narrower than two spacings but wider than 1.4: a row down
+          // its middle, so no gap shows between rows.
+          const G = dsep + d1;
+          if (G < 1.4 * dsep) continue;
+          const mx = x + (sgn * nx * G) / 2, my = y + (sgn * ny * G) / 2;
+          if (inM(mx, my) && nearest(mx, my) >= 0.65 * dsep) place(mx, my);
+        }
+      }
+      continue;
+    }
+    const [x, y] = order[oi++];
+    if (ok(x, y)) place(x, y);
+  }
+  for (const r of rows) { r.pts = simplify(r.pts, 0.25).map((p) => [p[0] + ox, p[1] + oy]); r.closed = false; }
+  return rows.filter((r) => r.pts.length >= 2);
+}
+
+// Orders flow rows into chains: from the end of each row to the nearest
+// end of an unsewn row, while that is within maxConnect (the rows beside
+// it); otherwise a new chain starts at the unsewn row end nearest the pen.
+function chainStreams(rows, pen, maxConnect) {
+  const cs = Math.max(4, maxConnect), grid = new Map();
+  const key = (p) => Math.floor(p[0] / cs) * 65536 + Math.floor(p[1] / cs);
+  rows.forEach((r, j) => { for (const e of [0, 1]) { const p = e ? r.pts[r.pts.length - 1] : r.pts[0], k = key(p); (grid.get(k) ?? grid.set(k, []).get(k)).push([j, e]); } r.used = false; });
+  const nearestEnd = (p, rad) => {
+    let best = null, bd = rad;
+    const gx = Math.floor(p[0] / cs), gy = Math.floor(p[1] / cs), R = Math.ceil(rad / cs);
+    for (let dy = -R; dy <= R; dy++) for (let dx = -R; dx <= R; dx++) for (const [j, e] of grid.get((gx + dx) * 65536 + gy + dy) ?? []) {
+      if (rows[j].used) continue; const q = e ? rows[j].pts[rows[j].pts.length - 1] : rows[j].pts[0], d = Math.hypot(q[0] - p[0], q[1] - p[1]);
+      if (d < bd) { bd = d; best = [j, e]; }
+    }
+    return best;
+  };
+  const chains = [];
+  let left = rows.length, chain = null;
+  while (left > 0) {
+    let pick = chain ? nearestEnd(pen, maxConnect) : null;
+    if (!pick) {
+      chain = []; chains.push(chain);
+      pick = nearestEnd(pen, 64 * cs);
+      if (!pick) { let bd = Infinity; rows.forEach((r, j) => { if (r.used) return; for (const e of [0, 1]) { const q = e ? r.pts[r.pts.length - 1] : r.pts[0], d = Math.hypot(q[0] - pen[0], q[1] - pen[1]); if (d < bd) { bd = d; pick = [j, e]; } } }); }
+    }
+    const [j, e] = pick, r = rows[j];
+    r.used = true; left--;
+    const pts = e ? r.pts.slice().reverse() : r.pts;
+    chain.push({ pts, row: j, closed: false });
+    pen = pts[pts.length - 1];
+  }
+  return chains;
 }
 
 // A loop traced from a ring skeleton ends next to where it started: close it.
@@ -1602,6 +2079,10 @@ export function digitize(image, options = {}) {
     if (!Number.isFinite(v)) v = preset[k] ?? DEFAULTS[k];
     o[k] = Math.min(hi, Math.max(lo, v));
   }
+  if (!FILL_STYLES.includes(o.fillStyle)) o.fillStyle = "auto";
+  if (o.fillPattern !== "auto" && !FILL_PATTERNS.includes(o.fillPattern)) o.fillPattern = "auto";
+  { const a = Number(o.fillAngle); o.fillAngle = Number.isFinite(a) && a >= 0 ? ((a % 180) + 180) % 180 : -1; }
+  o.feather = o.feather !== false;
   const t0 = Date.now();
 
   // 1. Find the design on a coarse copy and crop to it.
@@ -1705,6 +2186,8 @@ export function digitize(image, options = {}) {
   if (o.blend && paletteLab.length > 1) { findBlends(img, labels, paletteLab, gw, gh, blendA, blendB, blendT); pruneBlends(ids, comps, gw, gh, blendA, blendB); }
   const hasBlend = new Uint8Array(N);
   for (let i = 0; i < gw * gh; i++) if (blendA[i] >= 0 && ids[i] >= 0) hasBlend[ids[i]] = 1;
+  const anyBlend = hasBlend.some((v) => v);
+  let lum = null; // picture brightness, for the flow of fur
 
   // 7. Layers. Shapes touching each other are ordered: fills below satins
   //    below line art, larger below smaller. A shape is sewn only after
@@ -1840,6 +2323,7 @@ export function digitize(image, options = {}) {
   // clearly different angles so neighbors catch the light differently.
   // Fewer sections (fewer travels) still count. Blends share one angle.
   const fillAngle = new Float64Array(N).fill(Math.PI / 4);
+  const shapeInfo = new Array(N).fill(null);
   {
     const fills = comps.filter((c) => c.type === "fill" && !hasBlend[c.id]).sort((a, b) => b.area - a.area);
     const near = Array.from({ length: N }, () => []);
@@ -1877,7 +2361,51 @@ export function digitize(image, options = {}) {
         if (v < bv) { bv = v; best = a; }
       });
       chosen.set(c.id, best); fillAngle[c.id] = best;
+      // Convex hull area, for how solid (not hollowed, not lobed) it is.
+      const bp = [];
+      for (let y = c.y0; y <= c.y1; y++) { let a = -1, b = -1; for (let x = c.x0; x <= c.x1; x++) if (ids[y * gw + x] === c.id) { if (a < 0) a = x; b = x; } if (a >= 0) bp.push([a, y], [b + 1, y], [a, y + 1], [b + 1, y + 1]); }
+      bp.sort((p, q) => p[0] - q[0] || p[1] - q[1]);
+      const cr = (o_, a, b) => (a[0] - o_[0]) * (b[1] - o_[1]) - (a[1] - o_[1]) * (b[0] - o_[0]);
+      const lo = [], hi = [];
+      for (const q of bp) { while (lo.length >= 2 && cr(lo[lo.length - 2], lo[lo.length - 1], q) <= 0) lo.pop(); lo.push(q); }
+      for (let k = bp.length - 1; k >= 0; k--) { const q = bp[k]; while (hi.length >= 2 && cr(hi[hi.length - 2], hi[hi.length - 1], q) <= 0) hi.pop(); hi.push(q); }
+      const hull = [...lo.slice(0, -1), ...hi.slice(0, -1)];
+      let ha = 0; for (let k = 0; k < hull.length; k++) { const a = hull[k], b = hull[(k + 1) % hull.length]; ha += a[0] * b[1] - b[0] * a[1]; }
+      // Holes (shapes sewn on top of it, letters cut out of a background)
+      // count as part of it: a disk with a mountain on it is still solid.
+      const bw2 = c.x1 - c.x0 + 3, bh2 = c.y1 - c.y0 + 3, out = new Uint8Array(bw2 * bh2), q = [0];
+      out[0] = 1;
+      for (let h2 = 0; h2 < q.length; h2++) {
+        const k = q[h2], x = k % bw2, y = (k - x) / bw2;
+        for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+          const X = x + dx, Y = y + dy; if (X < 0 || Y < 0 || X >= bw2 || Y >= bh2) continue;
+          const kk = Y * bw2 + X, gx = X + c.x0 - 1, gy = Y + c.y0 - 1;
+          if (out[kk] || (gx >= c.x0 && gx <= c.x1 && gy >= c.y0 && gy <= c.y1 && ids[gy * gw + gx] === c.id)) continue;
+          out[kk] = 1; q.push(kk);
+        }
+      }
+      const filled = bw2 * bh2 - q.length;
+      shapeInfo[c.id] = { axis, elong, solidity: filled / Math.max(1, Math.abs(ha) / 2), solid: c.area / Math.max(1, Math.abs(ha) / 2) };
     }
+  }
+  // Fill style per shape, as a professional picks it: small shapes plain
+  // tatami; a round, solid shape with nothing on it a radial (sunburst)
+  // fill; a bending or lobed organic shape (fur, a petal, a tongue) a flow
+  // fill whose rows follow its form; everything else straight tatami at the
+  // angle chosen above. Blends keep straight rows (their two threads
+  // interlock row by row). The app's settings can force one style or angle.
+  const fillStyle = new Array(N).fill("tatami"), usedStyle = new Array(N).fill(null);
+  for (const c of comps) {
+    if (c.type !== "fill") continue;
+    if (o.fillAngle >= 0) fillAngle[c.id] = (o.fillAngle * Math.PI) / 180;
+    const info = shapeInfo[c.id];
+    if (hasBlend[c.id] || !info || c.applique) continue;
+    if (o.fillStyle !== "auto") { fillStyle[c.id] = o.fillStyle; continue; }
+    const aMM = c.area * cell * cell;
+    const topEnclosed = above[c.id].some((r) => enclosed(r, c.id));
+    if (aMM < 12) continue;
+    if (info.elong < 1.12 && info.solid > 0.94 && aMM >= 40 && aMM <= 500 && !topEnclosed) fillStyle[c.id] = "radial";
+    else if (aMM >= 25 && (info.solidity < 0.86 || info.elong >= 2.2)) fillStyle[c.id] = "flow";
   }
 
   // 8. Sewing order: layer by layer, batching colors so a thread is only
@@ -2214,22 +2742,143 @@ export function digitize(image, options = {}) {
     }
     const inside = inFill(c);
     plan.ownArea = (x, y) => inside(x + 0.5, y + 0.5);
-    const box = fillMask(c).box;
+    const M = fillMask(c), box = M.box;
     // Fill angle: chosen per shape above (blends share one angle).
     const angle = fillAngle[c.id];
+    const sp = o.fillSpacing / cell;
+    let style = fillStyle[c.id];
+    let polyRows = null;
+    if (style === "flow" || style === "contour" || style === "radial") {
+      polyRows = style === "radial" ? radialRows(c, M, sp) : curvedRows(c, M, sp, style);
+      if (!polyRows || !polyRows.length) { style = "tatami"; polyRows = null; }
+    }
+    usedStyle[c.id] = style;
+    const pattern = o.fillPattern === "auto" ? (style === "flow" || style === "contour" ? "random" : "tatami") : o.fillPattern;
     if (o.underlay) {
       // Edge run first (even coverage at the edges, as a crayon works the
-      // outline), then the crossing tatami lattice.
+      // outline), then the crossing tatami lattice. A gradient fades to an
+      // open fill, so it gets the edge run alone (a lattice would show).
       edgeRun(c, ids, dist, 0.6, 2.5);
-      const sc = scanRows(inComp(c.id, 0.6 / cell), { x0: c.x0, y0: c.y0, x1: c.x1, y1: c.y1 }, angle + Math.PI / 2, o.underlaySpacing / cell);
-      sewChains(plan, chainRuns(sc.rows, penPx(), sc.toXY, 4 / cell), sc, "underlay");
+      if (style !== "gradient") {
+        const sc = scanRows(inComp(c.id, 0.6 / cell), { x0: c.x0, y0: c.y0, x1: c.x1, y1: c.y1 }, angle + Math.PI / 2, o.underlaySpacing / cell);
+        sewChains(plan, chainRuns(sc.rows, penPx(), sc.toXY, 4 / cell), sc, "underlay");
+      }
     }
-    const sp = o.fillSpacing / cell;
-    const sc = scanRows(inside, box, angle, sp);
-    extend(sc.rows);
     plan.laying = true;
-    sewChains(plan, chainRuns(sc.rows, penPx(), sc.toXY, 3 * sp + 1 / cell), sc, "fill");
+    plan.pattern = pattern;
+    if (polyRows) {
+      const chains = style === "radial" ? polyRows : style === "flow" ? chainStreams(polyRows, penPx(), 3 * sp + 1 / cell) : chainPolys(polyRows, penPx(), 3 * sp + 1 / cell, sp);
+      sewPolyChains(plan, chains, "fill", pattern);
+    } else {
+      const sc = scanRows(inside, box, angle, sp);
+      let rows = sc.rows;
+      if (style === "gradient") rows = gradientRows(rows);
+      featherRows(c, rows, sc);
+      sewChains(plan, chainRuns(rows, penPx(), sc.toXY, (style === "gradient" ? 8 : 3) * sp + 1 / cell), sc, "fill");
+    }
+    plan.pattern = null;
     plan.laying = false;
+  }
+
+  // Row ends: pull compensation, and where two shaded fills meet (fur, a
+  // painted look) feathered edges: each row ends a little short of or past
+  // the boundary at random, so the colors mesh as hair does instead of
+  // meeting on a hard line (Embrilliance's feathering, used for fur).
+  function endExt(c, end, prev, key) {
+    let e = pcPx;
+    if (!o.feather || !(anyBlend || fillStyle[c.id] === "flow")) return e;
+    const dx = end[0] - prev[0], dy = end[1] - prev[1], L = Math.hypot(dx, dy) || 1;
+    const px = Math.floor(end[0] + (dx / L) * (0.4 / cell)), py = Math.floor(end[1] + (dy / L) * (0.4 / cell));
+    if (px < 0 || py < 0 || px >= gw || py >= gh) return e;
+    const r = ids[py * gw + px];
+    if (r < 0 || r === c.id || !soft[c.id].includes(r)) return e;
+    return e + Math.max(-0.7 * U, (hash01(key * 2654435761 + c.id * 40503) * 0.8 - 0.3) / cell);
+  }
+  function featherRows(c, rows, sc) {
+    for (const runs of rows) runs.forEach((r, j) => {
+      const a = sc.toXY(r.u0, r.v), b = sc.toXY(r.u1, r.v);
+      const ea = endExt(c, a, b, r.row * 64 + j * 2), eb = endExt(c, b, a, r.row * 64 + j * 2 + 1);
+      r.u0 -= ea; r.u1 += eb;
+      if (r.u1 < r.u0) { const m = (r.u0 + r.u1) / 2; r.u0 = r.u1 = m; }
+    });
+    return rows;
+  }
+  // Gradient: rows open up from full cover on one side to about a quarter
+  // on the other (row spacing growing row by row), for shading.
+  function gradientRows(rows) {
+    if (rows.length < 4) return rows;
+    const r0 = rows[0][0].row, r1 = rows[rows.length - 1][0].row, out = [];
+    let acc = 1;
+    for (const runs of rows) {
+      const t = (runs[0].row - r0) / Math.max(1, r1 - r0);
+      acc += 1 / (1 + 3 * t);
+      if (acc >= 1) { acc -= 1; out.push(runs); }
+    }
+    return out;
+  }
+  // Curved rows: flow (rows follow the shape's form) or contour (rows echo
+  // the outline inward), as level lines on the shape's stitching mask.
+  function curvedRows(c, M, sp, style) {
+    const { bw, bh, m } = M;
+    const D = edt(m, bw, bh);
+    let rows;
+    if (style === "flow") {
+      const info = shapeInfo[c.id];
+      if (!info) return null;
+      if (!lum) { lum = new Float32Array(gw * gh); for (let i = 0; i < gw * gh; i++) lum[i] = 0.3 * img.data[4 * i] + 0.59 * img.data[4 * i + 1] + 0.11 * img.data[4 * i + 2]; }
+      rows = streamRows(m, bw, bh, flowField(m, bw, bh, D, M.x0, M.y0, cell, info.axis, info.elong, lum, gw), sp, M.x0, M.y0);
+    } else rows = isoLines(D, m, bw, bh, sp, M.x0, M.y0);
+    rows = rows.filter((r) => r.pts.length >= 2 && plen(r.pts) >= 0.4 / cell);
+    rows.forEach((r, j) => {
+      if (r.closed) return;
+      const P = r.pts, n = P.length;
+      // Flow rows that end against another row (not at the edge) get no pull compensation.
+      const e0 = r.e0 === false ? 0 : endExt(c, P[0], P[1], j * 2 + (r.k ?? 0) * 977), e1 = r.e1 === false ? 0 : endExt(c, P[n - 1], P[n - 2], j * 2 + 1 + (r.k ?? 0) * 977);
+      r.pts = extendRow(P, e0, e1);
+    });
+    return rows;
+  }
+  // Radial (sunburst): rays from the shape's center out to its edge. Rays
+  // drop out toward the center in halves (every other ray stops at half
+  // the radius, and so on), so the rows stay about one spacing apart and
+  // the center doesn't pile up. Sewn out along one ray and back in along
+  // the next.
+  function radialRows(c, M, sp) {
+    const { bw, bh, m, x0, y0 } = M;
+    const inM = (x, y) => { const xi = Math.floor(x) - x0, yi = Math.floor(y) - y0; return xi >= 0 && yi >= 0 && xi < bw && yi < bh && m[yi * bw + xi] === 1; };
+    let sx = 0, sy = 0, n = 0;
+    for (let y = c.y0; y <= c.y1; y++) for (let x = c.x0; x <= c.x1; x++) if (ids[y * gw + x] === c.id) { sx += x + 0.5; sy += y + 0.5; n++; }
+    const cx = sx / n, cy = sy / n;
+    if (!inM(cx, cy)) return null;
+    let Rmax = 0;
+    for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) if (m[y * bw + x]) Rmax = Math.max(Rmax, Math.hypot(x + x0 + 0.5 - cx, y + y0 + 0.5 - cy));
+    const nr = 2 ** Math.max(3, Math.ceil(Math.log2((2 * Math.PI * Rmax) / (1.2 * sp)))), dA = (2 * Math.PI) / nr, rc = 0.3 / cell;
+    const rays = [];
+    for (let j = 0; j < nr; j++) {
+      let tz = 0; if (j === 0) tz = Math.log2(nr); else while (!((j >> tz) & 1)) tz++;
+      const a = j * dA, ca = Math.cos(a), sa = Math.sin(a);
+      const r0 = Math.max(rc, (0.6 * sp) / (2 ** tz * dA));
+      if (!inM(cx + ca * r0, cy + sa * r0)) continue;
+      let r = r0; while (r < Rmax + 2 && inM(cx + ca * (r + 0.5), cy + sa * (r + 0.5))) r += 0.5;
+      if (r - r0 < 0.4 / cell) continue;
+      r += pcPx;
+      rays.push({ pts: [[cx + ca * r0, cy + sa * r0], [cx + ca * r, cy + sa * r]], row: j, closed: false });
+    }
+    rays.forEach((ray, k) => { if (k % 2) ray.pts.reverse(); });
+    // One chain while the hop between rays stays on the shape.
+    const chains = [];
+    let cur = null;
+    for (const ray of rays) {
+      const a = cur?.at(-1).pts.at(-1), b = ray.pts[0];
+      let ok = !!a;
+      if (a) {
+        const L = Math.hypot(b[0] - a[0], b[1] - a[1]), n = Math.ceil(L * 2), skip = pcPx + 1.5;
+        for (let t = 1; t < n && ok; t++) { const d = (L * t) / n; if (d > skip && L - d > skip) ok = inM(a[0] + ((b[0] - a[0]) * t) / n, a[1] + ((b[1] - a[1]) * t) / n); }
+      }
+      if (!ok) chains.push((cur = []));
+      cur.push(ray);
+    }
+    return chains;
   }
 
   // Satin, section by section, each following the local stroke direction.
@@ -2476,7 +3125,7 @@ export function digitize(image, options = {}) {
   design.timeMs = Date.now() - t0;
   // Benchmark/debug: the working grid and shapes, so a checker can verify
   // where every stitch lands (ops then carry [.., shapeId, mode]).
-  if (o.trace) design.trace = { trims: plan.trimLog ?? [], cell, gw, gh, ids, dist, blendA, blendB, comps: comps.map((c) => ({ label: c.label, type: c.type, area: c.area, widthMM: c.widthMM, below: below[c.id], stop: c.stop, x0: c.x0, y0: c.y0, x1: c.x1, y1: c.y1 })), offsetX: -cx, offsetY: -cy };
+  if (o.trace) design.trace = { trims: plan.trimLog ?? [], cell, gw, gh, ids, dist, blendA, blendB, comps: comps.map((c) => ({ label: c.label, type: c.type, area: c.area, widthMM: c.widthMM, below: below[c.id], stop: c.stop, style: usedStyle[c.id], blend: !!hasBlend[c.id], info: shapeInfo[c.id], x0: c.x0, y0: c.y0, x1: c.x1, y1: c.y1 })), offsetX: -cx, offsetY: -cy };
   return design;
 }
 

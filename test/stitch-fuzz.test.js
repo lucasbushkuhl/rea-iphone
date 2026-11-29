@@ -14,6 +14,10 @@ const cases = [
   ["hairline", { widthMM: 100 }], ["thinWide", { widthMM: 60 }], ["tiny3", { widthMM: 30 }],
   ["logo", { widthMM: 60, patch: true, cutLine: true, baste: true }], ["logo", { widthMM: 50, fabric: "towel" }],
   ["rings", { widthMM: 50, blend: false, underlay: false, ties: false, returnToOrigin: false }], ["logo", { widthMM: 50, fabric: "cap", bean: true }],
+  // Fill styles and patterns forced on every fill.
+  ["logo", { widthMM: 80, fillStyle: "radial" }], ["rings", { widthMM: 50, fillStyle: "contour", fillPattern: "diamond" }],
+  ["photo", { widthMM: 80, fillStyle: "flow" }], ["logo", { widthMM: 80, fillStyle: "gradient", fillAngle: 30 }],
+  ["layerCycle", { widthMM: 50, fillStyle: "flow", fillPattern: "zigzag" }], ["rainbow", { widthMM: 60, fillPattern: "lines" }],
 ];
 if (LONG) {
   for (const w of [20, 50, 100, 250, 400]) for (const img of ["logo", "rings", "lineArt", "rainbow", "dots", "tiny16"]) cases.push([img, { widthMM: w }]);

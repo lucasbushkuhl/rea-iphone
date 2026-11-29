@@ -264,6 +264,66 @@ test("cartoon: outline last, one stop per color, varied fill angles, eye white k
   assert.ok(Math.min(diff, Math.PI - diff) > Math.PI / 8, `fill angles ${med.map((a) => Math.round((a * 180) / Math.PI))}`);
 });
 
+// Fill styles, as a professional picks them per shape. Shapes drawn in one
+// color on white, 10 px per mm.
+function shapeImage(W, H, inside) {
+  const S = 10, data = new Uint8ClampedArray(W * S * H * S * 4);
+  for (let y = 0; y < H * S; y++) for (let x = 0; x < W * S; x++) {
+    const ink = inside(x / S, y / S), o = (y * W * S + x) * 4;
+    data[o] = ink ? 30 : 255; data[o + 1] = ink ? 90 : 255; data[o + 2] = ink ? 160 : 255; data[o + 3] = 255;
+  }
+  return { width: W * S, height: H * S, data };
+}
+// A bent band (a crescent), a disc and a rectangle.
+const crescent = (x, y) => { const r = Math.hypot(x - 30, y - 34); return r >= 16 && r <= 26 && y <= 34; };
+const disc = (x, y) => Math.hypot(x - 15, y - 15) <= 10;
+const rect = (x, y) => x >= 5 && x < 45 && y >= 5 && y < 25;
+const topSegs = (d) => { const segs = []; let prev = null; for (const [cmd, x, y, , , m] of d.ops) { if (cmd === CMD.STITCH && prev && m === "") segs.push([...prev, x, y]); if (cmd === CMD.STITCH || cmd === CMD.JUMP) prev = [x, y]; } return segs; };
+
+test("fill styles: a bent band gets flow rows that turn with it, a disc radial, a rectangle straight tatami", () => {
+  const styleOf = (img, mm) => digitize(img, { widthMM: mm, trace: true }).trace.comps.filter((c) => c.type === "fill").map((c) => c.style);
+  assert.deepEqual(styleOf(shapeImage(60, 40, crescent), 60), ["flow"]);
+  assert.deepEqual(styleOf(shapeImage(30, 30, disc), 20), ["radial"]);
+  assert.deepEqual(styleOf(shapeImage(50, 30, rect), 50), ["tatami"]);
+  // The band's rows run along it: stitches at its left end run up and
+  // down, at its top they run across.
+  const d = digitize(shapeImage(60, 40, crescent), { widthMM: 60, trace: true });
+  const segs = topSegs(d).filter(([ax, ay, bx, by]) => Math.hypot(bx - ax, by - ay) > 1);
+  const cx = (Math.min(...segs.map((s) => s[0])) + Math.max(...segs.map((s) => s[0]))) / 2;
+  const top = Math.min(...segs.map((s) => s[1]));
+  const angleNear = (fx, fy) => {
+    const v = segs.filter(([ax, ay]) => fx(ax) && fy(ay)).map(([ax, ay, bx, by]) => { const a = Math.abs(Math.atan2(by - ay, bx - ax)); return Math.min(a, Math.PI - a); });
+    v.sort((a, b) => a - b); return v[v.length >> 1];
+  };
+  const leftEnd = angleNear((x) => x < cx - 20, (y) => y > top + 19), crown = angleNear((x) => Math.abs(x - cx) < 4, (y) => y < top + 6);
+  assert.ok(leftEnd > (55 * Math.PI) / 180, `left end rows at ${Math.round((leftEnd * 180) / Math.PI)} degrees`);
+  assert.ok(crown < Math.PI / 6, `top rows at ${Math.round((crown * 180) / Math.PI)} degrees`);
+});
+
+test("fill styles: every style and pattern covers its shape", () => {
+  const img = shapeImage(60, 40, crescent);
+  for (const [fillStyle, fillPattern] of [["tatami", "tatami"], ["flow", "random"], ["contour", "tatami"], ["radial", "lines"], ["tatami", "diamond"], ["tatami", "zigzag"]]) {
+    const d = digitize(img, { widthMM: 60, fillStyle, fillPattern, trace: true });
+    const segs = topSegs(d);
+    const cell = d.trace.cell, near = (px, py) => segs.some(([ax, ay, bx, by]) => { const vx = bx - ax, vy = by - ay, t = Math.max(0, Math.min(1, ((px - ax) * vx + (py - ay) * vy) / (vx * vx + vy * vy || 1))); return Math.hypot(px - ax - t * vx, py - ay - t * vy) < 0.25; });
+    // Points 0.5 mm or more inside the band (the design is centered).
+    const { gw, gh, ids, dist, offsetX, offsetY } = d.trace;
+    let n = 0, bare = 0;
+    for (let y = 0; y < gh; y += 7) for (let x = 0; x < gw; x += 7) { const i = y * gw + x; if (ids[i] < 0 || dist[i] < 0.5 / cell) continue; n++; if (!near(x * cell + offsetX, y * cell + offsetY)) bare++; }
+    assert.ok(n > 200 && bare / n < 0.02, `${fillStyle}/${fillPattern}: ${bare} of ${n} points bare`);
+  }
+});
+
+test("fill patterns: needle points land differently, density stays the same", () => {
+  const img = shapeImage(50, 30, rect), pts = {};
+  for (const p of ["tatami", "random", "lines", "zigzag"]) pts[p] = new Set(topSegs(digitize(img, { widthMM: 50, fillPattern: p, trace: true })).map(([, , x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`));
+  for (const p of ["random", "lines", "zigzag"]) {
+    const shared = [...pts[p]].filter((k) => pts.tatami.has(k)).length;
+    assert.ok(shared < 0.5 * pts[p].size, `${p} shares ${shared} of ${pts[p].size} needle points with tatami`);
+    assert.ok(Math.abs(pts[p].size - pts.tatami.size) < 0.15 * pts.tatami.size, `${p}: ${pts[p].size} needle points vs ${pts.tatami.size}`);
+  }
+});
+
 test("gradients: two threads interlock in the blend zone", () => {
   const W = 400, H = 200, data = new Uint8ClampedArray(W * H * 4);
   const A = [240, 200, 50], B = [200, 40, 40];
