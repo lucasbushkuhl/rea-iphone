@@ -48,10 +48,12 @@ function lab(rgb) {
   return [116 * y - 16, 500 * (x - y), 200 * (y - z)];
 }
 const rgbOf = (n) => [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+// The PEC "Applique ..." entries (62-64) are machine prompts, not threads:
+// a color matched to one shows up as "APPLIQUE MATERIAL" on Brother screens.
 export function nearestThread(rgb, chart) {
   const a = lab(rgb);
   let best = 0, bd = Infinity;
-  chart.forEach(([, c], i) => { const b = lab(rgbOf(c)); const d = Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]); if (d < bd) { bd = d; best = i; } });
+  chart.forEach(([name, c], i) => { if (name.startsWith("Applique")) return; const b = lab(rgbOf(c)); const d = Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]); if (d < bd) { bd = d; best = i; } });
   return { index: best + 1, name: chart[best][0], rgb: rgbOf(chart[best][1]) };
 }
 
@@ -89,19 +91,30 @@ function* steps(design, { yUp, max }) {
   }
 }
 
-// Trim as N jumps that end where they started.
+// Trim as N jumps that end where they started: +2, -4, +4, ..., back to 0
+// (0.2 mm wiggles; no zero-length jumps, which some controllers skip).
+// N is a whole number >= 1; anything else would leave the needle offset.
 function trimJumps(n) {
-  const out = [];
-  const pattern = [[2, 2], [-4, -4], [2, 2]];
-  for (let i = 0; i < Math.max(1, n); i++) out.push(i < 3 ? pattern[i] : [0, 0]);
+  n = Number.isFinite(n) ? Math.max(1, Math.round(n)) : 3;
   if (n === 1) return [[0, 0]];
-  if (n === 2) return [[2, 2], [-2, -2]];
+  const out = [];
+  let p = 0;
+  for (let i = 0; i < n; i++) { const q = i === n - 1 ? 0 : i % 2 ? -2 : 2; out.push([q - p, q - p]); p = q; }
   return out;
 }
 
-function extents(design) {
-  const b = design.bounds;
-  return { minX: Math.round(b.minX * 10), maxX: Math.round(b.maxX * 10), minY: Math.round(b.minY * 10), maxY: Math.round(b.maxY * 10) };
+// Extents of what the file actually encodes (0.1 mm, the format's own y
+// direction): every needle position, jumps included, and the start point,
+// so they are never negative and are 0 for an empty design. `end` is where
+// the needle finishes.
+function extents(design, yUp) {
+  let minX = 0, maxX = 0, minY = 0, maxY = 0, x = 0, y = 0;
+  for (const [cmd, mx, my] of design.ops) {
+    if (cmd !== CMD.STITCH && cmd !== CMD.JUMP) continue;
+    x = Math.round(mx * 10); y = Math.round((yUp ? -my : my) * 10);
+    if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y;
+  }
+  return { minX, maxX, minY, maxY, end: [x, y] };
 }
 
 // ---------- DST ----------
@@ -130,12 +143,15 @@ export function writeDST(design, { label = "DESIGN", trimJumps: tj = 3 } = {}) {
     else if (s.cmd === CMD.COLOR) { body.u8(0, 0, 0xc3); records++; colorChanges++; }
   }
   body.u8(0, 0, 0xf3); records++;
-  const e = extents(design);
+  const e = extents(design, true);
   const name = label.replace(/[^\x20-\x7e]/g, "").slice(0, 16).padEnd(16, " ");
-  // Same header layout Embrilliance writes.
-  const head = `LA:${name}\rST:${String(records).padStart(7)}\rCO:${String(colorChanges).padStart(3)}\r` +
-    `+X:${String(e.maxX).padStart(5)}\r-X:${String(-e.minX).padStart(5)}\r+Y:${String(-e.minY).padStart(5)}\r-Y:${String(e.maxY).padStart(5)}\r` +
-    `AX:+    0\rAY:+    0\rMX:+    0\rMY:+    0\rPD:******\r\x1a`;
+  const n = (v, w) => String(v).padStart(w);
+  const signed = (v) => (v < 0 ? "-" : "+") + n(Math.abs(v), 5);
+  // Same header layout Embrilliance writes. AX/AY: where the needle ends,
+  // relative to the start.
+  const head = `LA:${name}\rST:${n(records, 7)}\rCO:${n(colorChanges, 3)}\r` +
+    `+X:${n(e.maxX, 5)}\r-X:${n(-e.minX, 5)}\r+Y:${n(e.maxY, 5)}\r-Y:${n(-e.minY, 5)}\r` +
+    `AX:${signed(e.end[0])}\rAY:${signed(e.end[1])}\rMX:+    0\rMY:+    0\rPD:******\r\x1a`;
   const out = new Bytes().str(head);
   out.pad(512 - out.length, 0x20);
   return Uint8Array.from([...out.out(), ...body.out()]);
@@ -165,7 +181,7 @@ export function writeJEF(design, { date = new Date() } = {}) {
   }
   body.u8(0x80, 0x10); points++;
   const colors = design.colors.map((c) => nearestThread(c.rgb, JEF_THREADS).index);
-  const e = extents(design);
+  const e = extents(design, true);
   const halfW = Math.max(e.maxX, -e.minX), halfH = Math.max(e.maxY, -e.minY);
   const hoops = [[1100, 1100, 0], [500, 500, 1], [1400, 2000, 2], [1260, 1100, 3], [2000, 2000, 4]];
   const fit = hoops.filter(([w, h]) => halfW * 2 <= w && halfH * 2 <= h).sort((a, b) => a[0] * a[1] - b[0] * b[1])[0];
@@ -173,8 +189,9 @@ export function writeJEF(design, { date = new Date() } = {}) {
   const ds = `${date.getFullYear()}${pad2(date.getMonth() + 1)}${pad2(date.getDate())}${pad2(date.getHours())}${pad2(date.getMinutes())}${pad2(date.getSeconds())}`;
   const h = new Bytes();
   h.i32le(0x74 + colors.length * 8).i32le(0x14).str(ds).u8(0, 0).i32le(colors.length).i32le(points).i32le(fit ? fit[2] : 2);
-  h.i32le(-e.minX).i32le(-e.minY).i32le(e.maxX).i32le(e.maxY);
-  for (const [w, hh] of [[1100, 1100], [500, 500], [1400, 2000], [2300, 2000]]) {
+  h.i32le(-e.minX).i32le(e.maxY).i32le(e.maxX).i32le(-e.minY); // left, top, right, bottom
+  // Distances to the edges of hoop codes 0..3 (110x110, 50x50, 140x200, 126x110).
+  for (const [w, hh] of [[1100, 1100], [500, 500], [1400, 2000], [1260, 1100]]) {
     if (halfW * 2 <= w && halfH * 2 <= hh) { const x = w / 2 - halfW, y = hh / 2 - halfH; h.i32le(x).i32le(y).i32le(x).i32le(y); }
     else h.i32le(-1).i32le(-1).i32le(-1).i32le(-1);
   }
@@ -207,8 +224,12 @@ function pecThumb(design, ci) {
 
 export function writePEC(design, { label = "DESIGN" } = {}) {
   const colors = design.colors.map((c) => nearestThread(c.rgb, PEC_THREADS).index);
+  // One byte holds colors - 1 and 0xFF means "no colors": 255 stops at most.
+  if (colors.length > 255) throw new RangeError(`PES/PEC holds at most 255 color stops (this design has ${colors.length})`);
   const b = new Bytes();
-  b.str("LA:").str(label.replace(/[^\x20-\x7e]/g, "").slice(0, 16).padEnd(16, " ")).str("\r");
+  // Brother machines show 8 characters (PE-Design, pyembroidery and
+  // libembroidery all write at most 8, space padded to 16).
+  b.str("LA:").str(label.replace(/[^\x20-\x7e]/g, "").slice(0, 8).padEnd(16, " ")).str("\r");
   b.pad(12, 0x20).u8(0xff, 0x00).u8(6, 38).pad(12, 0x20);
   b.u8(Math.max(0, colors.length - 1));
   for (const c of colors) b.u8(c);
@@ -216,12 +237,15 @@ export function writePEC(design, { label = "DESIGN" } = {}) {
   // Stitch block.
   const blockStart = b.length;
   b.u8(0, 0).u24le(0).u8(0x31, 0xff, 0xf0);
-  const e = extents(design);
+  const e = extents(design, false);
   b.u16le(e.maxX - e.minX).u16le(e.maxY - e.minY).u16le(0x1e0).u16le(0x1b0);
   b.u16be(0x9000 | (-e.minX & 0xfff)).u16be(0x9000 | (-e.minY & 0xfff));
   let toggle = 2, trimNext = false;
   const long = (v, flag) => { const n = (v & 0x0fff) | 0x8000 | (flag << 8); b.u16be(n); };
   for (const s of steps(design, { yUp: false, max: 2047 })) {
+    // A trim rides on the jump that follows it; with no jump next (a color
+    // change, the end) it is written on its own, so it still cuts first.
+    if (trimNext && s.cmd !== CMD.JUMP && s.cmd !== CMD.TRIM) { long(0, 0x20); long(0, 0x20); trimNext = false; }
     if (s.cmd === CMD.STITCH) {
       if (s.dx >= -64 && s.dx <= 63 && s.dy >= -64 && s.dy <= 63) b.u8(s.dx & 0x7f, s.dy & 0x7f);
       else { long(s.dx, 0); long(s.dy, 0); }
