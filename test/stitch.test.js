@@ -1,0 +1,269 @@
+// Threadmark: digitizing and the four machine formats, each read back with an
+// independent decoder, plus the app in headless Chromium.
+import { test, after } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import { digitize, finish, CMD } from "../stitch/engine.js";
+import { writeDST, writePES, writeJEF, writeEXP, zip, crc32, nearestThread, PEC_THREADS } from "../stitch/formats.js";
+
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
+
+// A 600x400 test image: white background, a red disc (fill), a blue bar
+// 4 mm tall (satin), a green ring (satin that has to turn), a white hole in
+// the disc, and one anti-aliased edge.
+function testImage() {
+  const W = 600, H = 400, data = new Uint8ClampedArray(W * H * 4);
+  const put = (x, y, [r, g, b]) => { const o = (y * W + x) * 4; data[o] = r; data[o + 1] = g; data[o + 2] = b; data[o + 3] = 255; };
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    let c = [255, 255, 255];
+    const d1 = Math.hypot(x - 170, y - 190);
+    if (d1 < 120) c = [200, 30, 45];
+    if (d1 < 120 && d1 > 119) c = [228, 140, 150]; // anti-aliased rim
+    if (Math.hypot(x - 150, y - 170) < 22) c = [255, 255, 255]; // hole
+    if (x >= 330 && x < 570 && y >= 300 && y < 324) c = [30, 60, 170];
+    const d2 = Math.hypot(x - 450, y - 150);
+    if (d2 > 80 && d2 < 110) c = [40, 150, 70];
+    put(x, y, c);
+  }
+  return { width: W, height: H, data };
+}
+
+const design = digitize(testImage(), { widthMM: 100 });
+
+test("digitize: colors, background, size, centering", () => {
+  assert.equal(design.colors.length, 3, design.colors.map((c) => c.hex).join(" "));
+  const hexes = design.colors.map((c) => c.hex);
+  assert.ok(!hexes.includes("#ffffff"), "white background is left out");
+  assert.equal(hexes[0], "#c81e2d", "largest color sews first");
+  assert.ok(Math.abs(design.widthMM - 100) < 3, `width ${design.widthMM}`);
+  const b = design.bounds;
+  assert.ok(Math.abs(b.minX + b.maxX) < 0.3 && Math.abs(b.minY + b.maxY) < 0.3, "centered on the origin");
+  assert.equal(design.ops.at(-1)[0], CMD.END);
+  assert.ok(design.stats.stitches > 2000, `${design.stats.stitches} stitches`);
+});
+
+test("digitize: stitch lengths, satin and fill, ties, trims", () => {
+  let prev = null, longest = 0;
+  const lengths = [];
+  for (const [cmd, x, y] of design.ops) {
+    if (cmd === CMD.STITCH && prev) { const d = Math.hypot(x - prev[0], y - prev[1]); longest = Math.max(longest, d); lengths.push(d); }
+    if (cmd === CMD.STITCH || cmd === CMD.JUMP) prev = [x, y];
+  }
+  assert.ok(longest <= 8.1, `longest stitch ${longest.toFixed(2)} mm`);
+  // Satin bar (blue, 4 mm): strokes run across it, about 4.4 mm with pull comp.
+  const blue = design.colors.findIndex((c) => c.hex === "#1e3caa");
+  const blueLens = [];
+  prev = null;
+  for (const [cmd, x, y, ci] of design.ops) {
+    if (cmd === CMD.STITCH && prev && ci === blue) blueLens.push(Math.hypot(x - prev[0], y - prev[1]));
+    if (cmd === CMD.STITCH || cmd === CMD.JUMP) prev = [x, y];
+  }
+  const across = blueLens.filter((d) => d > 3.8 && d < 5);
+  assert.ok(across.length > 150, `satin strokes across the bar: ${across.length}`);
+  // Every trim is preceded by a tie-off and followed by a jump.
+  design.ops.forEach((op, i) => {
+    if (op[0] !== CMD.TRIM) return;
+    const next = design.ops[i + 1];
+    assert.ok(next[0] === CMD.JUMP || next[0] === CMD.COLOR, "trim then jump or color change");
+  });
+  assert.equal(design.ops.filter((o) => o[0] === CMD.COLOR).length, design.colors.length - 1);
+});
+
+test("digitize: fixed color count and no background removal", () => {
+  const d = digitize(testImage(), { widthMM: 60, colors: 2 });
+  assert.equal(d.colors.length, 2);
+  const all = digitize(testImage(), { widthMM: 60, removeBackground: false });
+  assert.ok(all.colors.some((c) => c.hex === "#ffffff"), "background stitched when asked");
+  assert.throws(() => digitize({ width: 10, height: 10, data: new Uint8ClampedArray(400) }, {}), /Nothing to stitch/);
+});
+
+// Positions the encoder should produce: absolute 0.1 mm, needle moves only.
+function expected(d, yUp) {
+  const pts = [];
+  for (const [cmd, x, y] of d.ops) if (cmd === CMD.STITCH || cmd === CMD.JUMP) pts.push([Math.round(x * 10), Math.round((yUp ? -y : y) * 10), cmd]);
+  return pts;
+}
+const stitchesOf = (pts) => pts.filter((p) => p[2] === CMD.STITCH).map(([x, y]) => `${x},${y}`);
+
+// ---------- DST ----------
+function readDST(buf) {
+  const header = Buffer.from(buf.subarray(0, 512)).toString("latin1");
+  const out = [];
+  let x = 0, y = 0, colors = 0, records = 0;
+  for (let i = 512; i + 2 < buf.length; i += 3) {
+    const [b0, b1, b2] = [buf[i], buf[i + 1], buf[i + 2]];
+    records++;
+    if (b2 === 0xf3) break;
+    if ((b2 & 0xc3) === 0xc3) { colors++; continue; }
+    const bit = (b, m) => ((b & m) ? 1 : 0);
+    const dx = bit(b0, 1) - bit(b0, 2) + 9 * (bit(b0, 4) - bit(b0, 8)) + 3 * (bit(b1, 1) - bit(b1, 2)) + 27 * (bit(b1, 4) - bit(b1, 8)) + 81 * (bit(b2, 4) - bit(b2, 8));
+    const dy = bit(b0, 0x80) - bit(b0, 0x40) + 9 * (bit(b0, 0x20) - bit(b0, 0x10)) + 3 * (bit(b1, 0x80) - bit(b1, 0x40)) + 27 * (bit(b1, 0x20) - bit(b1, 0x10)) + 81 * (bit(b2, 0x20) - bit(b2, 0x10));
+    x += dx; y += dy;
+    out.push([x, y, b2 & 0x80 ? CMD.JUMP : CMD.STITCH]);
+  }
+  return { header, out, colors, records };
+}
+
+test("DST: Tajima header and ternary records decode to the same stitches", () => {
+  const buf = writeDST(design, { label: "TEST", trimJumps: 3 });
+  const r = readDST(buf);
+  assert.match(r.header, /^LA:TEST {12}\rST: *\d+\rCO: *2\r\+X: *\d+\r-X: *\d+\r\+Y: *\d+\r-Y: *\d+\rAX:\+ {4}0\rAY:\+ {4}0\rMX:\+ {4}0\rMY:\+ {4}0\rPD:\*{6}\r\x1a/);
+  assert.equal(Number(r.header.match(/ST: *(\d+)/)[1]), r.records);
+  assert.equal(r.colors, 2);
+  assert.equal(buf.length, 512 + r.records * 3);
+  assert.deepEqual(stitchesOf(r.out), stitchesOf(expected(design, true)));
+  const e = design.bounds;
+  assert.equal(Number(r.header.match(/\+X: *(\d+)/)[1]), Math.round(e.maxX * 10));
+  // A trim is three jumps that return to where they started.
+  const trims = design.stats.trims;
+  const jumpsInFile = r.out.filter((p) => p[2] === CMD.JUMP).length;
+  assert.ok(jumpsInFile >= trims * 4, `${jumpsInFile} jumps for ${trims} trims`);
+});
+
+test("DST: record encoding covers every move from -121 to 121", () => {
+  for (let dx = -121; dx <= 121; dx += 1) {
+    const ops = [[CMD.STITCH, 0, 0, 0], [CMD.STITCH, dx / 10, -((dx * 7) % 121) / 10, 0], [CMD.END, 0, 0, 0]];
+    const d = finish(ops, [{ rgb: [0, 0, 0], hex: "#000000" }]);
+    const r = readDST(writeDST(d));
+    assert.deepEqual(r.out.at(-1).slice(0, 2), [dx, ((dx * 7) % 121) + 0]);
+  }
+});
+
+// ---------- PES / PEC ----------
+function readPES(buf) {
+  assert.equal(Buffer.from(buf.subarray(0, 8)).toString("latin1"), "#PES0001");
+  const pec = buf[8] | (buf[9] << 8) | (buf[10] << 16) | (buf[11] << 24);
+  assert.equal(Buffer.from(buf.subarray(pec, pec + 3)).toString("latin1"), "LA:");
+  const nColors = buf[pec + 48] + 1;
+  const colors = [...buf.subarray(pec + 49, pec + 49 + nColors)];
+  const block = pec + 512;
+  const thumb = buf[block + 2] | (buf[block + 3] << 8) | (buf[block + 4] << 16);
+  let i = block + 20, x = 0, y = 0;
+  const out = [];
+  let changes = 0;
+  const val = () => {
+    const b = buf[i];
+    if (b & 0x80) { const v = ((b & 0x0f) << 8) | buf[i + 1]; const flags = b & 0x70; i += 2; return { v: v & 0x800 ? v - 0x1000 : v, flags }; }
+    i += 1; return { v: b & 0x40 ? b - 0x80 : b, flags: 0 };
+  };
+  for (;;) {
+    if (buf[i] === 0xff) { i++; break; }
+    if (buf[i] === 0xfe && buf[i + 1] === 0xb0) { i += 3; changes++; continue; }
+    const a = val(), b = val();
+    x += a.v; y += b.v;
+    out.push([x, y, a.flags & 0x30 ? CMD.JUMP : CMD.STITCH, a.flags]);
+  }
+  return { colors, changes, out, thumbAt: block + thumb, end: i, nColors };
+}
+
+test("PES: version 1 header, PEC palette, stitch block and thumbnails", () => {
+  const buf = writePES(design, { label: "TEST" });
+  const r = readPES(buf);
+  assert.equal(r.nColors, 3);
+  assert.deepEqual(r.colors, design.colors.map((c) => nearestThread(c.rgb, PEC_THREADS).index));
+  assert.equal(r.changes, 2);
+  assert.equal(r.thumbAt, r.end, "thumbnail offset points just past the stitches");
+  assert.equal(buf.length, r.end + 228 * (r.nColors + 1), "one 48x38 thumbnail plus one per color");
+  assert.deepEqual(stitchesOf(r.out), stitchesOf(expected(design, false)));
+  assert.ok(r.out.some((p) => p[3] & 0x20), "trims are flagged on jumps");
+  assert.equal(nearestThread([0, 0, 0], PEC_THREADS).name, "Black");
+});
+
+// ---------- JEF ----------
+test("JEF: header, hoop, colors and stitches", () => {
+  const buf = writeJEF(design, { date: new Date(2026, 0, 2, 3, 4, 5) });
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const start = dv.getInt32(0, true), nColors = dv.getInt32(24, true);
+  assert.equal(nColors, 3);
+  assert.equal(start, 0x74 + 8 * nColors);
+  assert.equal(Buffer.from(buf.subarray(8, 22)).toString("latin1"), "20260102030405");
+  assert.equal(dv.getInt32(32, true), 0, "a 100 x 55 mm design fits the 110x110 hoop");
+  let i = start, x = 0, y = 0;
+  const out = [];
+  for (;;) {
+    if (buf[i] === 0x80) {
+      const c = buf[i + 1];
+      if (c === 0x10) break;
+      if (c === 0x02) { x += dv.getInt8(i + 2); y += dv.getInt8(i + 3); out.push([x, y, CMD.JUMP]); }
+      i += 4; continue;
+    }
+    x += dv.getInt8(i); y += dv.getInt8(i + 1); out.push([x, y, CMD.STITCH]); i += 2;
+  }
+  assert.equal(i + 2, buf.length);
+  assert.deepEqual(stitchesOf(out), stitchesOf(expected(design, true)));
+});
+
+// ---------- EXP ----------
+test("EXP: signed byte pairs with jump and color codes", () => {
+  const buf = writeEXP(design);
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  let i = 0, x = 0, y = 0, colors = 0;
+  const out = [];
+  while (i < buf.length) {
+    if (buf[i] === 0x80) {
+      if (buf[i + 1] === 0x01) colors++;
+      if (buf[i + 1] === 0x04) { x += dv.getInt8(i + 2); y += dv.getInt8(i + 3); out.push([x, y, CMD.JUMP]); }
+      i += 4; continue;
+    }
+    x += dv.getInt8(i); y += dv.getInt8(i + 1); out.push([x, y, CMD.STITCH]); i += 2;
+  }
+  assert.equal(colors, 2);
+  assert.deepEqual(stitchesOf(out), stitchesOf(expected(design, true)));
+});
+
+test("ZIP: store-only archive with correct CRCs", () => {
+  const a = new Uint8Array([1, 2, 3]), b = new TextEncoder().encode("hello");
+  const z = zip([{ name: "a.dst", data: a }, { name: "b.txt", data: b }]);
+  const dv = new DataView(z.buffer);
+  assert.equal(dv.getUint32(0, true), 0x04034b50);
+  assert.equal(dv.getUint32(14, true), crc32(a));
+  assert.equal(crc32(new TextEncoder().encode("123456789")), 0xcbf43926);
+  const eocd = z.length - 22;
+  assert.equal(dv.getUint32(eocd, true), 0x06054b50);
+  assert.equal(dv.getUint16(eocd + 10, true), 2);
+});
+
+// ---------- the app ----------
+let playwright = null;
+try { playwright = createRequire(import.meta.url)("playwright"); } catch { /* optional */ }
+let server;
+after(() => server?.close?.());
+
+test("app: builds, digitizes a sample in a worker, downloads all formats", { skip: !playwright && "Playwright not installed" }, async () => {
+  const site = mkdtempSync(join(tmpdir(), "threadmark-site-"));
+  execFileSync(process.execPath, [join(ROOT, "scripts", "build-web.mjs"), site], { stdio: "pipe" });
+  for (const f of ["index.html", "app.js", "engine.js", "formats.js", "worker.js", "samples.js", "sw.js", "manifest.webmanifest", "icons/icon-180.png"]) assert.ok(existsSync(join(site, "stitch", f)), f);
+  assert.doesNotMatch(readFileSync(join(site, "stitch", "sw.js"), "utf8"), /__VERSION__|__PRECACHE__/);
+  const { serve } = await import("../scripts/serve.mjs");
+  server = await serve(site, 8231);
+  const browser = await playwright.chromium.launch();
+  try {
+    for (const colorScheme of ["light", "dark"]) {
+      const ctx = await browser.newContext({ ...playwright.devices["iPhone 13"], colorScheme, deviceScaleFactor: 1, acceptDownloads: true });
+      const page = await ctx.newPage();
+      const errors = [];
+      page.on("pageerror", (e) => errors.push(e.message));
+      page.on("console", (m) => { if (m.type() === "error") errors.push(m.text()); });
+      await page.goto("http://127.0.0.1:8231/stitch/");
+      await page.getByRole("button", { name: "Team lettering" }).click();
+      await page.waitForFunction(() => window.__threadmark?.state.design, null, { timeout: 60000 });
+      assert.ok(page.workers().some((w) => w.url().endsWith("/worker.js")), "digitizing runs in a worker");
+      assert.match(await page.textContent("#stats"), /Stitches/);
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+      assert.equal(overflow, 0, `${colorScheme}: scrolls sideways`);
+      const [dl] = await Promise.all([page.waitForEvent("download"), page.click("#dlAll")]);
+      assert.equal(dl.suggestedFilename(), "script_embroidery.zip");
+      const z = readFileSync(await dl.path());
+      for (const ext of [".dst", ".pes", ".jef", ".exp", "_threads.txt"]) assert.ok(z.includes(Buffer.from("script" + ext)), ext);
+      assert.deepEqual(errors, []);
+      await ctx.close();
+    }
+  } finally {
+    await browser.close();
+  }
+});

@@ -149,3 +149,4 @@ function buildApp(dir, { shared = [] } = {}) {
 }
 buildApp("scanner");
 buildApp("airscope", { shared: ["scanner/ble.js", "scanner/trackers.js"] });
+buildApp("stitch");

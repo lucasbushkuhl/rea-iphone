@@ -166,3 +166,46 @@ for (const [dir, size] of [["mipmap-mdpi", 48], ["mipmap-hdpi", 72], ["mipmap-xh
   writeFileSync(join(RES, dir, "ic_launcher.png"), renderAir(size, 1.1));
 }
 console.log(`icons written to ${RES}`);
+
+// ---- Threadmark: a satin zigzag under a needle, on an indigo field.
+const TM_OUT = join(dirname(fileURLToPath(import.meta.url)), "..", "stitch", "icons");
+mkdirSync(TM_OUT, { recursive: true });
+const TM_TOP = [0x3a, 0x68, 0xe0], TM_BOT = [0x23, 0x3f, 0xa8];
+const TM_THREAD = [0xff, 0xc8, 0x4a], TM_NEEDLE = [0xff, 0xff, 0xff];
+function tmShade(u, v, k) {
+  const x = (u - 0.5) / k + 0.5, y = (v - 0.5) / k + 0.5;
+  // Satin band: a zigzag between y=0.56 and y=0.72, x from 0.18 to 0.82.
+  if (x > 0.18 && x < 0.82 && y > 0.555 && y < 0.725) {
+    const t = (x - 0.18) / 0.064, f = t - Math.floor(t);
+    const yy = 0.56 + (Math.floor(t) % 2 === 0 ? f : 1 - f) * 0.16;
+    if (Math.abs(y - yy) < 0.022) return TM_THREAD;
+  }
+  // Needle: a thin diagonal shaft with an eye, point at the band.
+  const ax = 0.70, ay = 0.16, bx = 0.47, by = 0.60;
+  const t = Math.max(0, Math.min(1, ((x - ax) * (bx - ax) + (y - ay) * (by - ay)) / ((bx - ax) ** 2 + (by - ay) ** 2)));
+  const d = Math.hypot(x - (ax + t * (bx - ax)), y - (ay + t * (by - ay)));
+  const w = 0.03 * (1 - t * 0.85);
+  const eye = Math.hypot(x - (ax + 0.08 * (bx - ax)), y - (ay + 0.08 * (by - ay)));
+  if (d < w && eye > 0.012) return TM_NEEDLE;
+  // Thread through the eye, curving down to the band.
+  const cx = 0.60, cy = 0.33, r = 0.235;
+  const dd = Math.hypot(x - cx, y - cy);
+  if (Math.abs(dd - r) < 0.012 && x < 0.6 && y < 0.56 && y > 0.12) return TM_THREAD;
+  return null;
+}
+function renderTM(size, k) {
+  const rgb = Buffer.alloc(size * size * 3);
+  for (let py = 0; py < size; py++) for (let px = 0; px < size; px++) {
+    let r = 0, g = 0, b = 0;
+    for (let sy = 0; sy < 4; sy++) for (let sx = 0; sx < 4; sx++) {
+      const u = (px + (sx + 0.5) / 4) / size, v = (py + (sy + 0.5) / 4) / size;
+      const c = tmShade(u, v, k) ?? TM_TOP.map((t, i) => t + (TM_BOT[i] - t) * v);
+      r += c[0]; g += c[1]; b += c[2];
+    }
+    const o = (py * size + px) * 3;
+    rgb[o] = Math.round(r / 16); rgb[o + 1] = Math.round(g / 16); rgb[o + 2] = Math.round(b / 16);
+  }
+  return png(size, size, rgb);
+}
+for (const [name, size, k] of SIZES) writeFileSync(join(TM_OUT, name), renderTM(size, k));
+console.log(`icons written to ${TM_OUT}`);

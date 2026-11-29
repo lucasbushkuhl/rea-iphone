@@ -1,0 +1,859 @@
+// Image-to-embroidery engine (pure, no DOM; runs in a Web Worker or Node).
+//
+// Pipeline:
+//   1. Find the design: transparent pixels and a plain border-connected
+//      background are left out; the design is cropped to what remains.
+//   2. Resample to a working grid (0.1 mm per pixel for normal sizes).
+//   3. Thread colors: k-means in CIE Lab, then similar shades and
+//      anti-aliasing blends are merged into their parent colors.
+//   4. Clean-up: a 3x3 majority filter and removal of specks too small to
+//      stitch, so every region is something a needle can sew.
+//   5. Stitch type per shape: a distance transform gives each shape's stroke
+//      width. Shapes up to the satin limit (7 mm) are satin, split into
+//      sections that each follow the local stroke direction (from a
+//      structure tensor), so curves like rings and letters turn smoothly.
+//      Wider shapes get a tatami fill at the angle that needs the fewest
+//      sections.
+//   6. Underlay first (a crossing tatami lattice under fills, a zigzag under
+//      wider satins), then the top stitching, with pull compensation.
+//   7. Sewing order: colors largest first; within a color, nearest shape
+//      next. Short moves are nested as small run stitches; longer ones get
+//      a tie-off, a trim, a jump and a tie-in (the "tie/trim/tie" transit).
+//
+// Units: the result is in millimeters, origin at the design center, +y down.
+
+export const DEFAULTS = Object.freeze({
+  widthMM: 100,
+  colors: 0,               // 0 = automatic
+  maxAutoColors: 10,
+  removeBackground: true,
+  removeHoles: true,       // background color enclosed by the design (letter counters) is left out too
+  fillSpacing: 0.4,        // mm between tatami rows (4 points)
+  fillStitch: 3.5,         // mm tatami stitch length
+  satinSpacing: 0.4,       // mm between needle points on the same side of a satin
+  satinMaxWidth: 7,        // mm: shapes up to this stroke width are satin
+  satinMaxStitch: 7.5,     // mm: longer satin strokes are split
+  underlay: true,
+  pullComp: 0.2,           // mm added to each end of fill rows and satin strokes
+  ties: true,
+  tieLength: 0.7,          // mm per tie stitch
+  nestMax: 3,              // mm: shorter moves between shapes are sewn, not trimmed
+  nestStitch: 1.5,         // mm per nested stitch
+  minArea: 0.8,            // mm²: smaller specks are absorbed by their neighbors
+});
+
+export const CMD = Object.freeze({ STITCH: 0, JUMP: 1, TRIM: 2, COLOR: 3, END: 4 });
+const BG = 255;
+
+// ---------- color ----------
+const lin = (c) => { c /= 255; return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; };
+const LIN = Float64Array.from({ length: 256 }, (_, i) => lin(i));
+export function rgbToLab(r, g, b) {
+  const R = LIN[r], G = LIN[g], B = LIN[b];
+  let x = (R * 0.4124 + G * 0.3576 + B * 0.1805) / 0.95047;
+  let y = R * 0.2126 + G * 0.7152 + B * 0.0722;
+  let z = (R * 0.0193 + G * 0.1192 + B * 0.9505) / 1.08883;
+  const f = (t) => (t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116);
+  x = f(x); y = f(y); z = f(z);
+  return [116 * y - 16, 500 * (x - y), 200 * (y - z)];
+}
+export function labToRgb(L, a, b) {
+  const fy = (L + 16) / 116, fx = fy + a / 500, fz = fy - b / 200;
+  const inv = (t) => (t ** 3 > 0.008856 ? t ** 3 : (t - 16 / 116) / 7.787);
+  const X = inv(fx) * 0.95047, Y = inv(fy), Z = inv(fz) * 1.08883;
+  const toS = (c) => { c = c <= 0.0031308 ? 12.92 * c : 1.055 * c ** (1 / 2.4) - 0.055; return Math.max(0, Math.min(255, Math.round(c * 255))); };
+  return [toS(X * 3.2406 - Y * 1.5372 - Z * 0.4986), toS(-X * 0.9689 + Y * 1.8758 + Z * 0.0415), toS(X * 0.0557 - Y * 0.204 + Z * 1.057)];
+}
+const dE = (p, q) => Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]);
+export const hex = ([r, g, b]) => "#" + [r, g, b].map((v) => v.toString(16).padStart(2, "0")).join("");
+
+// Seeded RNG so the same image always gives the same file.
+function rng(seed = 0x9e3779b9) {
+  let s = seed >>> 0;
+  return () => { s = (s + 0x6d2b79f5) >>> 0; let t = s; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+}
+
+// ---------- resampling ----------
+// Box-filtered resample of an RGBA rectangle (sx, sy, sw, sh) to (dw, dh).
+function resample(img, sx, sy, sw, sh, dw, dh) {
+  const out = new Uint8ClampedArray(dw * dh * 4);
+  const { width: W, height: H, data } = img;
+  const fx = sw / dw, fy = sh / dh;
+  const nx = Math.max(1, Math.min(4, Math.ceil(fx))), ny = Math.max(1, Math.min(4, Math.ceil(fy)));
+  for (let y = 0; y < dh; y++) {
+    for (let x = 0; x < dw; x++) {
+      let r = 0, g = 0, b = 0, a = 0, n = 0;
+      for (let j = 0; j < ny; j++) {
+        const py = Math.min(H - 1, Math.max(0, Math.floor(sy + (y + (j + 0.5) / ny) * fy)));
+        for (let i = 0; i < nx; i++) {
+          const px = Math.min(W - 1, Math.max(0, Math.floor(sx + (x + (i + 0.5) / nx) * fx)));
+          const o = (py * W + px) * 4, al = data[o + 3];
+          r += data[o] * al; g += data[o + 1] * al; b += data[o + 2] * al; a += al; n++;
+        }
+      }
+      const o = (y * dw + x) * 4;
+      if (a > 0) { out[o] = r / a; out[o + 1] = g / a; out[o + 2] = b / a; }
+      out[o + 3] = a / n;
+    }
+  }
+  return { width: dw, height: dh, data: out };
+}
+
+// ---------- background ----------
+// The background is the dominant border color, if one color owns most of the
+// border; it's removed where it connects to the border (so a white letter
+// inside a white-bordered badge stays).
+function detectBackground(img) {
+  const { width: w, height: h, data } = img;
+  const samples = [];
+  const take = (x, y) => { const o = (y * w + x) * 4; if (data[o + 3] >= 128) samples.push(rgbToLab(data[o], data[o + 1], data[o + 2])); };
+  for (let x = 0; x < w; x++) { take(x, 0); take(x, h - 1); }
+  for (let y = 1; y < h - 1; y++) { take(0, y); take(w - 1, y); }
+  if (samples.length < (w + h)) return null; // mostly transparent border: alpha does the work
+  let best = null, bestN = 0;
+  const step = Math.max(1, Math.floor(samples.length / 200));
+  for (let i = 0; i < samples.length; i += step) {
+    let n = 0;
+    for (let j = 0; j < samples.length; j += step) if (dE(samples[i], samples[j]) < 10) n++;
+    if (n > bestN) { bestN = n; best = samples[i]; }
+  }
+  if (bestN / Math.ceil(samples.length / step) < 0.6) return null;
+  // Refine: mean of the matching samples.
+  const acc = [0, 0, 0]; let n = 0;
+  for (const s of samples) if (dE(s, best) < 10) { acc[0] += s[0]; acc[1] += s[1]; acc[2] += s[2]; n++; }
+  return acc.map((v) => v / n);
+}
+
+// Mask: 1 = design, 0 = left out.
+function designMask(img, bgLab, tol = 9, holes = false) {
+  const { width: w, height: h, data } = img;
+  const mask = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) mask[i] = data[i * 4 + 3] >= 128 ? 1 : 0;
+  if (!bgLab) return mask;
+  if (holes) {
+    for (let i = 0; i < w * h; i++) { const o = i * 4; if (mask[i] && dE(rgbToLab(data[o], data[o + 1], data[o + 2]), bgLab) < tol) mask[i] = 0; }
+    return mask;
+  }
+  const isBg = (i) => { const o = i * 4; return mask[i] === 1 && dE(rgbToLab(data[o], data[o + 1], data[o + 2]), bgLab) < tol; };
+  const stack = [];
+  const seed = (i) => { if (isBg(i)) { mask[i] = 0; stack.push(i); } };
+  for (let x = 0; x < w; x++) { seed(x); seed((h - 1) * w + x); }
+  for (let y = 0; y < h; y++) { seed(y * w); seed(y * w + w - 1); }
+  while (stack.length) {
+    const i = stack.pop(), x = i % w, y = (i - x) / w;
+    if (x > 0) seed(i - 1);
+    if (x < w - 1) seed(i + 1);
+    if (y > 0) seed(i - w);
+    if (y < h - 1) seed(i + w);
+  }
+  return mask;
+}
+
+// ---------- palette ----------
+function kmeans(points, weights, k, rand, iters = 24) {
+  const n = points.length;
+  const centers = [points[Math.floor(rand() * n)]];
+  const d2 = new Float64Array(n).fill(Infinity);
+  while (centers.length < k) {
+    let sum = 0;
+    const c = centers[centers.length - 1];
+    for (let i = 0; i < n; i++) { const d = dE(points[i], c) ** 2; if (d < d2[i]) d2[i] = d; sum += d2[i] * weights[i]; }
+    if (sum === 0) break;
+    let t = rand() * sum, pick = n - 1;
+    for (let i = 0; i < n; i++) { t -= d2[i] * weights[i]; if (t <= 0) { pick = i; break; } }
+    centers.push(points[pick]);
+  }
+  const assign = new Int32Array(n);
+  let cs = centers.map((c) => c.slice());
+  for (let it = 0; it < iters; it++) {
+    const acc = cs.map(() => [0, 0, 0, 0]);
+    let moved = 0;
+    for (let i = 0; i < n; i++) {
+      let bi = 0, bd = Infinity;
+      for (let j = 0; j < cs.length; j++) { const d = dE(points[i], cs[j]); if (d < bd) { bd = d; bi = j; } }
+      if (assign[i] !== bi) moved++;
+      assign[i] = bi;
+      const a = acc[bi], w = weights[i];
+      a[0] += points[i][0] * w; a[1] += points[i][1] * w; a[2] += points[i][2] * w; a[3] += w;
+    }
+    cs = acc.map((a, j) => (a[3] ? [a[0] / a[3], a[1] / a[3], a[2] / a[3]] : cs[j]));
+    if (moved === 0 && it > 0) break;
+  }
+  const wsum = new Float64Array(cs.length);
+  let sse = 0;
+  for (let i = 0; i < n; i++) { wsum[assign[i]] += weights[i]; sse += dE(points[i], cs[assign[i]]) ** 2 * weights[i]; }
+  return { centers: cs, weights: Array.from(wsum), sse };
+}
+
+// Distance from c to the segment p-q, and where along it (0..1) it falls.
+function segDist(c, p, q) {
+  const d = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+  const L2 = d[0] ** 2 + d[1] ** 2 + d[2] ** 2 || 1;
+  const t = ((c[0] - p[0]) * d[0] + (c[1] - p[1]) * d[1] + (c[2] - p[2]) * d[2]) / L2;
+  const tt = Math.max(0, Math.min(1, t));
+  return { dist: dE(c, [p[0] + d[0] * tt, p[1] + d[1] * tt, p[2] + d[2] * tt]), t };
+}
+
+function buildPalette(img, mask, opts) {
+  const { width: w, height: h, data } = img;
+  // Histogram on 5-bit-per-channel bins; weights are pixel counts.
+  const bins = new Map();
+  for (let i = 0; i < w * h; i++) {
+    if (!mask[i]) continue;
+    const o = i * 4, key = ((data[o] >> 3) << 10) | ((data[o + 1] >> 3) << 5) | (data[o + 2] >> 3);
+    const b = bins.get(key);
+    if (b) { b[0] += data[o]; b[1] += data[o + 1]; b[2] += data[o + 2]; b[3]++; } else bins.set(key, [data[o], data[o + 1], data[o + 2], 1]);
+  }
+  if (bins.size === 0) return [];
+  const points = [], weights = [];
+  for (const [r, g, b, n] of bins.values()) { points.push(rgbToLab(Math.round(r / n), Math.round(g / n), Math.round(b / n))); weights.push(n); }
+  const rand = rng(1234567);
+  const fixed = opts.colors > 0;
+  const k = Math.min(points.length, fixed ? opts.colors : opts.maxAutoColors);
+  let best = null;
+  for (let t = 0; t < 3; t++) { const r = kmeans(points, weights, k, rand); if (!best || r.sse < best.sse) best = r; }
+  let pal = best.centers.map((c, i) => ({ lab: c, w: best.weights[i] })).filter((p) => p.w > 0);
+  const total = pal.reduce((s, p) => s + p.w, 0);
+  const merge = (a, b) => ({ lab: a.lab.map((v, i) => (v * a.w + b.lab[i] * b.w) / (a.w + b.w)), w: a.w + b.w });
+  // Merge near-identical shades (always), then, in automatic mode, similar
+  // shades and the small in-between colors anti-aliasing leaves at edges.
+  const mergeBelow = fixed ? 4 : 12;
+  for (;;) {
+    let bi = -1, bj = -1, bd = mergeBelow;
+    for (let i = 0; i < pal.length; i++) for (let j = i + 1; j < pal.length; j++) { const d = dE(pal[i].lab, pal[j].lab); if (d < bd) { bd = d; bi = i; bj = j; } }
+    if (bi < 0) break;
+    pal[bi] = merge(pal[bi], pal[bj]); pal.splice(bj, 1);
+  }
+  if (!fixed) {
+    for (;;) {
+      pal.sort((a, b) => b.w - a.w);
+      let drop = -1;
+      for (let i = pal.length - 1; i >= 1 && drop < 0; i--) {
+        const p = pal[i], share = p.w / total;
+        if (share < 0.004) { drop = i; break; }
+        if (share > 0.06) continue;
+        const anchors = opts.bgLab ? [...pal, { lab: opts.bgLab, w: Infinity }] : pal;
+        for (let a = 0; a < anchors.length && drop < 0; a++) for (let b = a + 1; b < anchors.length; b++) {
+          if (a === i || b === i || anchors[a].w < p.w * 2 || anchors[b].w < p.w * 2) continue;
+          const s = segDist(p.lab, anchors[a].lab, anchors[b].lab);
+          if (s.dist < 12 && s.t > 0.05 && s.t < 0.95) { drop = i; break; }
+        }
+      }
+      if (drop < 0) break;
+      pal.splice(drop, 1);
+    }
+  }
+  return pal.map((p) => p.lab);
+}
+
+// ---------- labels and regions ----------
+function labelPixels(img, mask, palette) {
+  const { width: w, height: h, data } = img;
+  const labels = new Uint8Array(w * h).fill(BG);
+  const cache = new Map();
+  for (let i = 0; i < w * h; i++) {
+    if (!mask[i]) continue;
+    const o = i * 4, key = (data[o] << 16) | (data[o + 1] << 8) | data[o + 2];
+    let l = cache.get(key);
+    if (l === undefined) {
+      const lab = rgbToLab(data[o], data[o + 1], data[o + 2]);
+      let bd = Infinity; l = 0;
+      for (let j = 0; j < palette.length; j++) { const d = dE(lab, palette[j]); if (d < bd) { bd = d; l = j; } }
+      cache.set(key, l);
+    }
+    labels[i] = l;
+  }
+  return labels;
+}
+
+// Colors that exist only as thin halos along other colors' edges (JPEG
+// ringing, anti-aliasing against a removed background) are folded into
+// their neighbors. Real thin details are many pixels wide at 0.1 mm per
+// pixel, so few of their pixels touch an edge.
+function dropEdgeColors(labels, w, h, palette) {
+  const area = new Map(), edge = new Map();
+  let total = 0;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x, l = labels[i];
+    if (l === BG) continue;
+    total++;
+    area.set(l, (area.get(l) ?? 0) + 1);
+    if ((x > 0 && labels[i - 1] !== l) || (x < w - 1 && labels[i + 1] !== l) || (y > 0 && labels[i - w] !== l) || (y < h - 1 && labels[i + w] !== l)) edge.set(l, (edge.get(l) ?? 0) + 1);
+  }
+  const near = (l, d) => palette.some((p, j) => j !== l && area.has(j) && dE(p, palette[l]) < d);
+  const drop = new Set([...area].filter(([l, a]) => {
+    const share = a / total, ratio = (edge.get(l) ?? 0) / a;
+    return (share < 0.1 && ratio > 0.6 && near(l, 40)) || (share < 0.4 && ratio > 0.3 && near(l, 30));
+  }).map(([l]) => l));
+  if (!drop.size || drop.size === area.size) return;
+  const PENDING = 254;
+  for (let i = 0; i < w * h; i++) if (drop.has(labels[i])) labels[i] = PENDING;
+  const counts = new Map();
+  for (let pass = 0; pass < 64; pass++) {
+    const next = labels.slice();
+    let left = 0;
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      if (labels[i] !== PENDING) continue;
+      counts.clear();
+      for (let j = -1; j <= 1; j++) for (let k = -1; k <= 1; k++) {
+        const X = x + k, Y = y + j;
+        if (X < 0 || Y < 0 || X >= w || Y >= h) continue;
+        const l = labels[Y * w + X];
+        if (l !== PENDING) counts.set(l, (counts.get(l) ?? 0) + 1);
+      }
+      let bl = PENDING, bc = 0;
+      for (const [l, c] of counts) if (c > bc || (c === bc && l !== BG)) { bc = c; bl = l; }
+      next[i] = bl;
+      if (bl === PENDING) left++;
+    }
+    labels.set(next);
+    if (!left) break;
+  }
+  for (let i = 0; i < w * h; i++) if (labels[i] === PENDING) labels[i] = BG;
+}
+
+function majorityFilter(labels, w, h) {
+  const out = labels.slice();
+  const counts = new Map();
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      counts.clear();
+      for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) { const l = labels[(y + j) * w + x + i]; counts.set(l, (counts.get(l) ?? 0) + 1); }
+      let bl = labels[y * w + x], bc = 0;
+      for (const [l, c] of counts) if (c > bc) { bc = c; bl = l; }
+      if (bc >= 5) out[y * w + x] = bl;
+    }
+  }
+  return out;
+}
+
+// 4-connected components of equal label. Returns ids (-1 for background).
+function components(labels, w, h) {
+  const ids = new Int32Array(w * h).fill(-1);
+  const comps = [];
+  const stack = [];
+  for (let s = 0; s < w * h; s++) {
+    if (labels[s] === BG || ids[s] >= 0) continue;
+    const id = comps.length, l = labels[s];
+    let area = 0, x0 = w, y0 = h, x1 = 0, y1 = 0;
+    ids[s] = id; stack.push(s);
+    while (stack.length) {
+      const i = stack.pop(), x = i % w, y = (i - x) / w;
+      area++;
+      if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+      const nb = [x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1, y > 0 ? i - w : -1, y < h - 1 ? i + w : -1];
+      for (const n of nb) if (n >= 0 && ids[n] < 0 && labels[n] === l) { ids[n] = id; stack.push(n); }
+    }
+    comps.push({ id, label: l, area, x0, y0, x1, y1 });
+  }
+  return { ids, comps };
+}
+
+// Specks too small to stitch take the label their border touches most.
+function absorbSpecks(labels, w, h, minPx) {
+  for (let pass = 0; pass < 3; pass++) {
+    const { ids, comps } = components(labels, w, h);
+    let changed = false;
+    for (const c of comps) {
+      if (c.area >= minPx) continue;
+      const votes = new Map();
+      for (let y = c.y0; y <= c.y1; y++) for (let x = c.x0; x <= c.x1; x++) {
+        const i = y * w + x;
+        if (ids[i] !== c.id) continue;
+        const nb = [x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1, y > 0 ? i - w : -1, y < h - 1 ? i + w : -1];
+        for (const n of nb) { if (n < 0) { votes.set(BG, (votes.get(BG) ?? 0) + 1); continue; } if (ids[n] !== c.id) votes.set(labels[n], (votes.get(labels[n]) ?? 0) + 1); }
+      }
+      let bl = BG, bv = -1;
+      for (const [l, v] of votes) if (v > bv) { bv = v; bl = l; }
+      for (let y = c.y0; y <= c.y1; y++) for (let x = c.x0; x <= c.x1; x++) { const i = y * w + x; if (ids[i] === c.id) labels[i] = bl; }
+      changed = true;
+    }
+    if (!changed) break;
+  }
+}
+
+// Chamfer distance (in pixels) from each pixel to the nearest pixel of a
+// different component.
+function distanceField(ids, w, h) {
+  const d = new Float32Array(w * h);
+  const D = 1, DD = Math.SQRT2;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x, id = ids[i];
+    if (id < 0) { d[i] = 0; continue; }
+    const edge = x === 0 || y === 0 || x === w - 1 || y === h - 1 || ids[i - 1] !== id || ids[i + 1] !== id || ids[i - w] !== id || ids[i + w] !== id;
+    d[i] = edge ? 1 : 1e9;
+  }
+  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+    const i = y * w + x; if (d[i] <= 1) continue; const id = ids[i];
+    let v = d[i];
+    if (ids[i - 1] === id) v = Math.min(v, d[i - 1] + D);
+    if (ids[i - w] === id) v = Math.min(v, d[i - w] + D);
+    if (ids[i - w - 1] === id) v = Math.min(v, d[i - w - 1] + DD);
+    if (ids[i - w + 1] === id) v = Math.min(v, d[i - w + 1] + DD);
+    d[i] = v;
+  }
+  for (let y = h - 2; y >= 1; y--) for (let x = w - 2; x >= 1; x--) {
+    const i = y * w + x; if (d[i] <= 1) continue; const id = ids[i];
+    let v = d[i];
+    if (ids[i + 1] === id) v = Math.min(v, d[i + 1] + D);
+    if (ids[i + w] === id) v = Math.min(v, d[i + w] + D);
+    if (ids[i + w + 1] === id) v = Math.min(v, d[i + w + 1] + DD);
+    if (ids[i + w - 1] === id) v = Math.min(v, d[i + w - 1] + DD);
+    d[i] = v;
+  }
+  return d;
+}
+
+// ---------- satin sections ----------
+// Splits a narrow shape into sections whose stitches run across the stroke.
+// The stroke direction comes from a structure tensor of the distance field's
+// gradient (doubled angles, so the two sides of a stroke agree).
+function satinSections(comp, ids, dist, w, cellMM, bins = 12) {
+  const { x0, y0, x1, y1, id } = comp;
+  const bw = x1 - x0 + 1, bh = y1 - y0 + 1;
+  const W1 = bw + 1;
+  const Sxx = new Float64Array(W1 * (bh + 1)), Syy = new Float64Array(W1 * (bh + 1)), Sxy = new Float64Array(W1 * (bh + 1));
+  const dAt = (x, y) => (x < 0 || y < 0 || x >= w || ids[y * w + x] !== id ? 0 : dist[y * w + x]);
+  for (let y = 0; y < bh; y++) {
+    let rxx = 0, ryy = 0, rxy = 0;
+    for (let x = 0; x < bw; x++) {
+      const X = x + x0, Y = y + y0;
+      let gx = 0, gy = 0;
+      if (ids[Y * w + X] === id) { gx = dAt(X + 1, Y) - dAt(X - 1, Y); gy = dAt(X, Y + 1) - dAt(X, Y - 1); }
+      rxx += gx * gx - gy * gy; ryy += gx * gx + gy * gy; rxy += 2 * gx * gy;
+      const o = (y + 1) * W1 + x + 1;
+      Sxx[o] = Sxx[o - W1] + rxx; Syy[o] = Syy[o - W1] + ryy; Sxy[o] = Sxy[o - W1] + rxy;
+    }
+  }
+  const r = Math.max(2, Math.min(24, Math.round(Math.max(1.5, comp.widthMM * 0.6) / cellMM)));
+  const box = (S, x, y) => {
+    const xa = Math.max(0, x - r), xb = Math.min(bw, x + r + 1), ya = Math.max(0, y - r), yb = Math.min(bh, y + r + 1);
+    return S[yb * W1 + xb] - S[ya * W1 + xb] - S[yb * W1 + xa] + S[ya * W1 + xa];
+  };
+  const bin = new Int16Array(bw * bh).fill(-1);
+  for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+    if (ids[(y + y0) * w + x + x0] !== id) continue;
+    const a = Math.atan2(box(Sxy, x, y), box(Sxx, x, y)) / 2; // gradient direction, -pi/2..pi/2
+    bin[y * bw + x] = ((Math.round(((a + Math.PI) % Math.PI) / (Math.PI / bins)) % bins) + bins) % bins;
+  }
+  // Connected sections of equal bin.
+  const sec = new Int32Array(bw * bh).fill(-1);
+  const secs = [];
+  const stack = [];
+  for (let s = 0; s < bw * bh; s++) {
+    if (bin[s] < 0 || sec[s] >= 0) continue;
+    const sid = secs.length, b = bin[s];
+    let area = 0;
+    sec[s] = sid; stack.push(s);
+    while (stack.length) {
+      const i = stack.pop(), x = i % bw, y = (i - x) / bw; area++;
+      for (const n of [x > 0 ? i - 1 : -1, x < bw - 1 ? i + 1 : -1, y > 0 ? i - bw : -1, y < bh - 1 ? i + bw : -1]) {
+        if (n >= 0 && sec[n] < 0 && bin[n] === b) { sec[n] = sid; stack.push(n); }
+      }
+    }
+    secs.push({ area, alive: true, bin: b });
+  }
+  // Merge small sections into the neighbor they share the most border with.
+  const minArea = Math.max(Math.max(4, comp.widthMM * comp.widthMM * 1.5) / (cellMM * cellMM), comp.area * 0.04);
+  const parent = secs.map((_, i) => i);
+  const find = (i) => { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
+  for (let round = 0; round < 8; round++) {
+    const border = new Map();
+    for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+      const i = y * bw + x; if (sec[i] < 0) continue;
+      const a = find(sec[i]);
+      for (const n of [x < bw - 1 ? i + 1 : -1, y < bh - 1 ? i + bw : -1]) {
+        if (n < 0 || sec[n] < 0) continue;
+        const b = find(sec[n]); if (a === b) continue;
+        const k1 = a + ":" + b, k2 = b + ":" + a;
+        border.set(k1, (border.get(k1) ?? 0) + 1); border.set(k2, (border.get(k2) ?? 0) + 1);
+      }
+    }
+    const order = secs.map((s, i) => i).filter((i) => find(i) === i && secs[i].area < minArea).sort((a, b) => secs[a].area - secs[b].area);
+    if (!order.length) break;
+    let merged = false;
+    for (const s of order) {
+      if (find(s) !== s) continue;
+      let best = -1, bv = 0;
+      for (const [k, v] of border) { const [a, b] = k.split(":").map(Number); if (a === s && find(b) !== s && v > bv) { bv = v; best = find(b); } }
+      if (best < 0) continue;
+      parent[s] = best; secs[best].area += secs[s].area; merged = true;
+    }
+    if (!merged) break;
+  }
+  // Final section map and each section's mean stitch angle.
+  const roots = new Map();
+  const out = new Int32Array(bw * bh).fill(-1);
+  const acc = [];
+  for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+    const i = y * bw + x; if (sec[i] < 0) continue;
+    const rt = find(sec[i]);
+    let k = roots.get(rt);
+    if (k === undefined) { k = acc.length; roots.set(rt, k); acc.push([0, 0, 0]); }
+    out[i] = k;
+    const a = (bin[i] * Math.PI) / bins;
+    acc[k][0] += Math.cos(2 * a); acc[k][1] += Math.sin(2 * a); acc[k][2]++;
+  }
+  return { map: out, bw, bh, x0, y0, angles: acc.map(([c, s]) => Math.atan2(s, c) / 2), count: acc.length };
+}
+
+// ---------- scanline rows ----------
+// Runs of `inside` along rows at `angle` (row direction), rows `spacing`
+// apart. Coordinates in pixels. Each run: { u0, u1, row }.
+function scanRows(inside, box, angle, spacing, step = 0.5) {
+  const c = Math.cos(angle), s = Math.sin(angle);
+  const corners = [[box.x0, box.y0], [box.x1 + 1, box.y0], [box.x0, box.y1 + 1], [box.x1 + 1, box.y1 + 1]];
+  let umin = Infinity, umax = -Infinity, vmin = Infinity, vmax = -Infinity;
+  for (const [x, y] of corners) { const u = x * c + y * s, v = -x * s + y * c; umin = Math.min(umin, u); umax = Math.max(umax, u); vmin = Math.min(vmin, v); vmax = Math.max(vmax, v); }
+  const rows = [];
+  const firstRow = Math.ceil(vmin / spacing + 0.5);
+  for (let r = firstRow; (r - 0.5) * spacing < vmax; r++) {
+    const v = (r - 0.5) * spacing;
+    const runs = [];
+    let start = null, last = null;
+    for (let u = umin; u <= umax; u += step) {
+      const x = u * c - v * s, y = u * s + v * c;
+      const ins = inside(x, y);
+      if (ins && start === null) start = u;
+      if (!ins && start !== null) { runs.push({ u0: start, u1: last, row: r, v }); start = null; }
+      if (ins) last = u;
+    }
+    if (start !== null) runs.push({ u0: start, u1: last, row: r, v });
+    if (runs.length) rows.push(runs);
+  }
+  return { rows, c, s, toXY: (u, v) => [u * c - v * s, u * s + v * c] };
+}
+
+// Orders runs into chains that sew back and forth across neighboring rows.
+// Chains start at a run with no unsewn neighbor on one side, so a fill sews
+// from one end of a section to the other.
+function chainRuns(rows, pen, toXY, maxConnect) {
+  const byRow = new Map();
+  for (const runs of rows) for (const r of runs) { r.used = false; (byRow.get(r.row) ?? byRow.set(r.row, []).get(r.row)).push(r); }
+  const all = rows.flat();
+  let remaining = all.length;
+  const overl = (a, b) => b.u0 <= a.u1 && b.u1 >= a.u0;
+  const free = (run, dr) => (byRow.get(run.row + dr) ?? []).filter((x) => !x.used && overl(run, x));
+  const chains = [];
+  while (remaining > 0) {
+    let best = null, bd = Infinity, bestEnd = 0, bestEndpoint = false;
+    for (const r of all) {
+      if (r.used) continue;
+      const endpoint = free(r, -1).length === 0 || free(r, 1).length === 0;
+      for (const e of [0, 1]) {
+        const p = toXY(e ? r.u1 : r.u0, r.v);
+        const d = Math.hypot(p[0] - pen[0], p[1] - pen[1]) + (endpoint ? 0 : 1e6);
+        if (d < bd) { bd = d; best = r; bestEnd = e; bestEndpoint = endpoint; }
+      }
+    }
+    void bestEndpoint;
+    const chain = [];
+    let cur = best, enterEnd = bestEnd;
+    const dir = free(cur, 1).length ? 1 : -1;
+    for (;;) {
+      cur.used = true; remaining--;
+      const a = enterEnd ? cur.u1 : cur.u0, b = enterEnd ? cur.u0 : cur.u1;
+      chain.push({ ua: a, ub: b, v: cur.v, row: cur.row });
+      const cand = free(cur, dir);
+      if (!cand.length) break;
+      let nb = null, nd = Infinity, ne = 0;
+      for (const x of cand) for (const e of [0, 1]) { const d = Math.abs((e ? x.u1 : x.u0) - b); if (d < nd) { nd = d; nb = x; ne = e; } }
+      const pa = toXY(b, cur.v), pb = toXY(ne ? nb.u1 : nb.u0, nb.v);
+      if (Math.hypot(pa[0] - pb[0], pa[1] - pb[1]) > maxConnect) break;
+      cur = nb; enterEnd = ne;
+    }
+    const last = chain[chain.length - 1];
+    pen = toXY(last.ub, last.v);
+    chains.push(chain);
+  }
+  return chains;
+}
+
+// ---------- the stitch list ----------
+class Plan {
+  constructor(opts, cell) { this.o = opts; this.cell = cell; this.ops = []; this.pen = null; this.tied = false; this.cut = true; this.colorIndex = -1; }
+  mm(p) { return [p[0] * this.cell, p[1] * this.cell]; }
+  push(cmd, p) { this.ops.push([cmd, p[0], p[1], this.colorIndex]); if (cmd !== CMD.TRIM && cmd !== CMD.COLOR) this.pen = p; }
+  stitch(p) {
+    if (this.pen && Math.hypot(p[0] - this.pen[0], p[1] - this.pen[1]) < 0.05) return;
+    this.push(CMD.STITCH, p);
+  }
+  // Short forward-and-back stitches that knot the thread.
+  tieAt(p, toward) {
+    if (!this.o.ties) return;
+    const L = this.o.tieLength, d = Math.hypot(toward[0] - p[0], toward[1] - p[1]) || 1;
+    const q = [p[0] + ((toward[0] - p[0]) / d) * L, p[1] + ((toward[1] - p[1]) / d) * L];
+    this.push(CMD.STITCH, q); this.push(CMD.STITCH, p); this.push(CMD.STITCH, q); this.push(CMD.STITCH, p);
+  }
+  lastDirFrom() {
+    for (let i = this.ops.length - 2; i >= 0; i--) {
+      const o = this.ops[i];
+      if (o[0] !== CMD.STITCH) break;
+      if (Math.hypot(o[1] - this.pen[0], o[2] - this.pen[1]) > 0.2) return [o[1], o[2]];
+    }
+    return [this.pen[0] + 1, this.pen[1]];
+  }
+  tieOff() { if (this.pen && this.tied) { this.tieAt(this.pen, this.lastDirFrom()); } this.tied = false; }
+  // Moves the needle to p (mm), next stitch heading toward `next`.
+  moveTo(p, next, insideLine) {
+    if (!this.pen || this.cut) { this.push(CMD.JUMP, p); this.tieAt(p, next); this.tied = true; this.cut = false; return; }
+    const d = Math.hypot(p[0] - this.pen[0], p[1] - this.pen[1]);
+    if (d < 0.25) return;
+    const nest = d <= this.o.nestMax || (insideLine && d <= 12);
+    if (nest) {
+      const step = d <= this.o.nestMax ? this.o.nestStitch : 2.5;
+      const n = Math.max(1, Math.ceil(d / step)), a = this.pen;
+      for (let i = 1; i <= n; i++) this.stitch([a[0] + ((p[0] - a[0]) * i) / n, a[1] + ((p[1] - a[1]) * i) / n]);
+      return;
+    }
+    this.tieOff();
+    this.push(CMD.TRIM, this.pen);
+    this.push(CMD.JUMP, p);
+    this.tieAt(p, next);
+    this.tied = true;
+  }
+  changeColor(ci) {
+    if (this.pen) { this.tieOff(); this.push(CMD.TRIM, this.pen); }
+    this.colorIndex = ci;
+    if (this.pen) this.push(CMD.COLOR, this.pen);
+    this.cut = true;
+  }
+}
+
+// Emits a section's chains. kind: "fill" | "satin" | "underlay".
+function sewChains(plan, chains, scan, kind, spacingPx, insideLine) {
+  const o = plan.o, cell = plan.cell;
+  const L = (kind === "underlay" ? 3 : o.fillStitch) / cell;
+  const phases = [0, 0.4, 0.8, 0.2, 0.6];
+  const minGap = 0.8 / cell;
+  for (const chain of chains) {
+    const first = chain[0];
+    const start = plan.mm(scan.toXY(first.ua, first.v));
+    plan.moveTo(start, plan.mm(scan.toXY(first.ub, first.v)), insideLine(plan.pen, start));
+    chain.forEach((seg, k) => {
+      const { ua, ub, v, row } = seg;
+      const dir = ub >= ua ? 1 : -1;
+      const len = Math.abs(ub - ua);
+      if (kind === "satin") {
+        // Satin: needle only at the two edges; skip the entry point of each
+        // stroke after the first, so consecutive strokes zigzag across.
+        if (k === 0) plan.stitch(plan.mm(scan.toXY(ua, v)));
+        const maxL = o.satinMaxStitch / cell;
+        const n = Math.max(1, Math.ceil(len / maxL));
+        const off = row % 2 ? 0.5 : 0; // split strokes alternate their split points
+        for (let i = 1; i < n; i++) plan.stitch(plan.mm(scan.toXY(ua + ((ub - ua) * (i - off)) / n, v)));
+        plan.stitch(plan.mm(scan.toXY(ub, v)));
+        return;
+      }
+      plan.stitch(plan.mm(scan.toXY(ua, v)));
+      const ph = kind === "underlay" ? 0 : phases[((row % 5) + 5) % 5];
+      const lo = Math.min(ua, ub), hi = Math.max(ua, ub);
+      const pts = [];
+      for (let m = Math.ceil(lo / L - ph); (m + ph) * L < hi; m++) { const u = (m + ph) * L; if (u - lo > minGap && hi - u > minGap) pts.push(u); }
+      if (dir < 0) pts.reverse();
+      for (const u of pts) plan.stitch(plan.mm(scan.toXY(u, v)));
+      plan.stitch(plan.mm(scan.toXY(ub, v)));
+    });
+  }
+}
+
+// ---------- main ----------
+export function digitize(image, options = {}) {
+  const o = { ...DEFAULTS, ...options };
+  const t0 = Date.now();
+
+  // 1. Find the design on a coarse copy and crop to it.
+  const cw = Math.min(image.width, 600), ch = Math.max(1, Math.round((image.height * cw) / image.width));
+  const coarse = resample(image, 0, 0, image.width, image.height, cw, ch);
+  const bgLab = o.removeBackground ? detectBackground(coarse) : null;
+  const cmask = o.removeBackground || hasTransparency(coarse) ? designMask(coarse, bgLab) : new Uint8Array(cw * ch).fill(1);
+  let bx0 = cw, by0 = ch, bx1 = -1, by1 = -1;
+  for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) if (cmask[y * cw + x]) { if (x < bx0) bx0 = x; if (x > bx1) bx1 = x; if (y < by0) by0 = y; if (y > by1) by1 = y; }
+  if (bx1 < 0) throw new Error("Nothing to stitch: the whole image looks like background. Turn off background removal or use an image with a design on it.");
+  const sxk = image.width / cw, syk = image.height / ch;
+  const crop = {
+    x: Math.max(0, (bx0 - 1) * sxk), y: Math.max(0, (by0 - 1) * syk),
+    x2: Math.min(image.width, (bx1 + 2) * sxk), y2: Math.min(image.height, (by1 + 2) * syk),
+  };
+  crop.w = crop.x2 - crop.x; crop.h = crop.y2 - crop.y;
+
+  // 2. Working grid.
+  const widthMM = Math.max(10, Math.min(400, o.widthMM));
+  const heightMM = (widthMM * crop.h) / crop.w;
+  let cell = Math.max(0.1, widthMM / 1400, heightMM / 1600);
+  const gw = Math.max(8, Math.round(widthMM / cell)), gh = Math.max(8, Math.round(heightMM / cell));
+  cell = widthMM / gw;
+  const img = resample(image, crop.x, crop.y, crop.w, crop.h, gw, gh);
+  const mask = o.removeBackground || hasTransparency(img) ? designMask(img, bgLab, 9, o.removeHoles) : new Uint8Array(gw * gh).fill(1);
+
+  // 3-4. Colors and clean-up.
+  o.bgLab = bgLab;
+  const paletteLab = buildPalette(img, mask, o);
+  if (!paletteLab.length) throw new Error("Nothing to stitch after removing the background.");
+  let labels = labelPixels(img, mask, paletteLab);
+  if (!(o.colors > 0)) dropEdgeColors(labels, gw, gh, paletteLab);
+  labels = majorityFilter(labels, gw, gh);
+  absorbSpecks(labels, gw, gh, Math.max(4, o.minArea / (cell * cell)));
+  const { ids, comps } = components(labels, gw, gh);
+  const dist = distanceField(ids, gw, gh);
+
+  // Colors present after clean-up, largest first.
+  const colorArea = new Map();
+  for (const c of comps) colorArea.set(c.label, (colorArea.get(c.label) ?? 0) + c.area);
+  const colorOrder = [...colorArea.keys()].sort((a, b) => colorArea.get(b) - colorArea.get(a));
+
+  // 5. Stitch type per shape.
+  for (const c of comps) {
+    let maxD = 0;
+    for (let y = c.y0; y <= c.y1; y++) for (let x = c.x0; x <= c.x1; x++) { const i = y * gw + x; if (ids[i] === c.id && dist[i] > maxD) maxD = dist[i]; }
+    c.widthMM = Math.max(cell, (2 * maxD - 1) * cell);
+    c.type = c.widthMM <= o.satinMaxWidth + 0.25 ? "satin" : "fill";
+  }
+
+  const plan = new Plan(o, cell);
+  const inComp = (id, insetPx = 0) => (x, y) => {
+    const xi = Math.floor(x), yi = Math.floor(y);
+    if (xi < 0 || yi < 0 || xi >= gw || yi >= gh) return false;
+    const i = yi * gw + xi;
+    return ids[i] === id && (insetPx <= 0 || dist[i] >= insetPx);
+  };
+  const lineInside = (id) => (a, b) => {
+    if (!a) return false;
+    const n = Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / (cell * 0.7));
+    const t = inComp(id);
+    for (let i = 0; i <= n; i++) if (!t((a[0] + ((b[0] - a[0]) * i) / n) / cell, (a[1] + ((b[1] - a[1]) * i) / n) / cell)) return false;
+    return true;
+  };
+  const pcPx = o.pullComp / cell;
+  const extend = (rows) => { for (const runs of rows) for (const r of runs) { r.u0 -= pcPx; r.u1 += pcPx; } return rows; };
+  const penPx = () => (plan.pen ? [plan.pen[0] / cell, plan.pen[1] / cell] : [gw / 2, gh / 2]);
+
+  const colors = [];
+  for (const label of colorOrder) {
+    const ci = colors.length;
+    plan.changeColor(ci);
+    const startOps = plan.ops.length;
+    const regs = comps.filter((c) => c.label === label);
+    const done = new Set();
+    while (done.size < regs.length) {
+      // Nearest unsewn shape of this color.
+      const p = penPx();
+      let next = null, nd = Infinity;
+      for (const c of regs) {
+        if (done.has(c.id)) continue;
+        const dx = Math.max(c.x0 - p[0], 0, p[0] - c.x1), dy = Math.max(c.y0 - p[1], 0, p[1] - c.y1);
+        const d = Math.hypot(dx, dy);
+        if (d < nd) { nd = d; next = c; }
+      }
+      done.add(next.id);
+      sewShape(next);
+    }
+    colors.push({ lab: paletteLab[label], rgb: labToRgb(...paletteLab[label]), areaMM2: colorArea.get(label) * cell * cell, opsFrom: startOps, opsTo: plan.ops.length });
+  }
+  plan.tieOff();
+  plan.push(CMD.END, plan.pen);
+
+  function sewShape(c) {
+    const box = { x0: c.x0, y0: c.y0, x1: c.x1, y1: c.y1 };
+    const inside = lineInside(c.id);
+    if (c.type === "fill") {
+      // Fill angle: the one of four that needs the fewest sections.
+      let angle = Math.PI / 4, bestN = Infinity;
+      for (const a of [Math.PI / 4, 0, Math.PI / 2, (3 * Math.PI) / 4]) {
+        const sc = scanRows(inComp(c.id), box, a, 1.5 / cell, 1);
+        const ch = chainRuns(sc.rows, penPx(), sc.toXY, (4 * 1.5) / cell);
+        if (ch.length < bestN - 0.5) { bestN = ch.length; angle = a; }
+      }
+      if (o.underlay) {
+        const sc = scanRows(inComp(c.id, 0.6 / cell), box, angle + Math.PI / 2, 2 / cell);
+        sewChains(plan, chainRuns(sc.rows, penPx(), sc.toXY, 4 / cell), sc, "underlay", 2 / cell, inside);
+      }
+      const sp = o.fillSpacing / cell;
+      const sc = scanRows(inComp(c.id), box, angle, sp);
+      extend(sc.rows);
+      sewChains(plan, chainRuns(sc.rows, penPx(), sc.toXY, 3 * sp + 1 / cell), sc, "fill", sp, inside);
+      return;
+    }
+    // Satin, section by section.
+    const S = satinSections(c, ids, dist, gw, cell);
+    const left = new Set(Array.from({ length: S.count }, (_, i) => i));
+    const secBox = Array.from({ length: S.count }, () => ({ x0: Infinity, y0: Infinity, x1: -1, y1: -1 }));
+    for (let y = 0; y < S.bh; y++) for (let x = 0; x < S.bw; x++) {
+      const k = S.map[y * S.bw + x]; if (k < 0) continue;
+      const b = secBox[k], X = x + S.x0, Y = y + S.y0;
+      if (X < b.x0) b.x0 = X; if (X > b.x1) b.x1 = X; if (Y < b.y0) b.y0 = Y; if (Y > b.y1) b.y1 = Y;
+    }
+    const inSec = (k, insetPx = 0) => (x, y) => {
+      const xi = Math.floor(x) - S.x0, yi = Math.floor(y) - S.y0;
+      if (xi < 0 || yi < 0 || xi >= S.bw || yi >= S.bh || S.map[yi * S.bw + xi] !== k) return false;
+      return insetPx <= 0 || dist[(yi + S.y0) * gw + xi + S.x0] >= insetPx;
+    };
+    while (left.size) {
+      const p = penPx();
+      let k = -1, kd = Infinity;
+      for (const s of left) { const b = secBox[s]; const d = Math.hypot(Math.max(b.x0 - p[0], 0, p[0] - b.x1), Math.max(b.y0 - p[1], 0, p[1] - b.y1)); if (d < kd) { kd = d; k = s; } }
+      left.delete(k);
+      const across = S.angles[k];
+      // Satin spacing is measured between needle points on the same side,
+      // so strokes are half that apart.
+      const sp = o.satinSpacing / 2 / cell;
+      if (o.underlay && c.widthMM >= 1.6) {
+        const usc = scanRows(inSec(k, 0.45 / cell), secBox[k], across, 1 / cell);
+        sewChains(plan, chainRuns(usc.rows, penPx(), usc.toXY, 4 / cell), usc, "satin", 1 / cell, inside);
+      }
+      const sc = scanRows(inSec(k), secBox[k], across, sp);
+      extend(sc.rows);
+      sewChains(plan, chainRuns(sc.rows, penPx(), sc.toXY, 3 * sp + 0.8 / cell), sc, "satin", sp, inside);
+    }
+  }
+
+  // Center the design on (0, 0).
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const op of plan.ops) { if (op[1] < minX) minX = op[1]; if (op[1] > maxX) maxX = op[1]; if (op[2] < minY) minY = op[2]; if (op[2] > maxY) maxY = op[2]; }
+  const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
+  const ops = plan.ops.map(([cmd, x, y, ci]) => [cmd, round1(x - cx), round1(y - cy), ci]);
+  const design = finish(ops, colors.map(({ rgb, areaMM2 }) => ({ rgb, hex: hex(rgb), areaMM2 })));
+  design.source = { crop, widthMM, heightMM, offsetX: -cx, offsetY: -cy };
+  design.timeMs = Date.now() - t0;
+  return design;
+}
+
+const round1 = (v) => Math.round(v * 10) / 10;
+function hasTransparency(img) { for (let i = 3; i < img.data.length; i += 4) if (img.data[i] < 128) return true; return false; }
+
+// Drops zero-length stitches and computes stats.
+export function finish(ops, colors) {
+  const out = [];
+  let px = null, py = null;
+  for (const op of ops) {
+    if (op[0] === CMD.STITCH && px !== null && op[1] === px && op[2] === py) continue;
+    out.push(op);
+    if (op[0] === CMD.STITCH || op[0] === CMD.JUMP) { px = op[1]; py = op[2]; }
+  }
+  let stitches = 0, trims = 0, jumps = 0, thread = 0, minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  const perColor = colors.map(() => ({ stitches: 0, threadMM: 0 }));
+  px = null;
+  for (const [cmd, x, y, ci] of out) {
+    if (cmd === CMD.STITCH) {
+      stitches++;
+      if (px !== null) { const d = Math.hypot(x - px, y - py); thread += d; if (perColor[ci]) perColor[ci].threadMM += d; }
+      if (perColor[ci]) perColor[ci].stitches++;
+      if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y;
+    }
+    if (cmd === CMD.TRIM) trims++;
+    if (cmd === CMD.JUMP) jumps++;
+    if (cmd === CMD.STITCH || cmd === CMD.JUMP) { px = x; py = y; }
+  }
+  const colorChanges = Math.max(0, colors.length - 1);
+  // Sewing time: 650 stitches/min (typical home machine), ~6 s per trim,
+  // ~30 s per thread change on a single-needle machine.
+  const minutes = stitches / 650 + (trims * 6) / 60 + (colorChanges * 30) / 60;
+  colors.forEach((c, i) => Object.assign(c, perColor[i]));
+  return {
+    ops: out, colors,
+    bounds: { minX, minY, maxX, maxY },
+    widthMM: round1(maxX - minX), heightMM: round1(maxY - minY),
+    stats: { stitches, trims, jumps, colorChanges, colors: colors.length, minutes, threadM: thread / 1000 },
+  };
+}

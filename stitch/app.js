@@ -1,0 +1,359 @@
+// Threadmark UI: load an image, digitize it in a worker, preview stitches,
+// download machine files.
+import { DEFAULTS, CMD, hex } from "./engine.js";
+import { writeDST, writePES, writeJEF, writeEXP, zip, colorSheet, nearestThread, PEC_THREADS, JEF_THREADS } from "./formats.js";
+import { SAMPLES } from "./samples.js";
+
+const $ = (id) => document.getElementById(id);
+const store = {
+  get(k, d) { try { const v = localStorage.getItem("threadmark:" + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem("threadmark:" + k, JSON.stringify(v)); } catch { /* private mode */ } },
+};
+
+const NUMERIC = ["fillSpacing", "fillStitch", "satinSpacing", "satinMaxWidth", "pullComp", "nestMax", "trimJumps", "minArea"];
+const CHECKS = ["removeBg", "removeHoles", "underlay", "ties"];
+const FABRICS = [["White", "#f7f7f4"], ["Heather gray", "#b9bcc2"], ["Black", "#1b1c1f"], ["Navy", "#1f2a44"], ["Red", "#a8212c"], ["Khaki", "#c8b48a"], ["Forest", "#2f4a36"]];
+
+const state = {
+  image: null,        // { width, height, data } sent to the worker
+  source: null,       // canvas holding the original, for the comparison view
+  name: "design",
+  design: null,       // last result from the worker
+  threadOverride: {}, // color index -> hex chosen by the user
+  fabric: store.get("fabric", FABRICS[1][1]),
+  zoom: 1, panX: 0, panY: 0, divider: 0.5,
+  job: 0,
+};
+
+// ---------- worker ----------
+let worker = null;
+function getWorker() {
+  if (!worker) {
+    worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
+    worker.onmessage = (e) => {
+      if (e.data.id !== state.job) return;
+      $("busy").hidden = true;
+      if (e.data.error) { showError(e.data.error); return; }
+      showError("");
+      state.design = e.data.design;
+      updateAll();
+    };
+    worker.onerror = (e) => { $("busy").hidden = true; showError("The digitizer stopped: " + (e.message || "unknown error")); };
+  }
+  return worker;
+}
+
+function options() {
+  const o = { widthMM: clamp(+$("width").value || 100, 20, 400), colors: +$("colors").value };
+  for (const k of NUMERIC) o[k] = +$(k).value;
+  o.removeBackground = $("removeBg").checked;
+  o.removeHoles = $("removeHoles").checked;
+  o.underlay = $("underlay").checked;
+  o.ties = $("ties").checked;
+  return o;
+}
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+let debounce = 0;
+function redigitize(delay = 250) {
+  if (!state.image) return;
+  clearTimeout(debounce);
+  debounce = setTimeout(() => {
+    state.job++;
+    $("busy").hidden = false;
+    getWorker().postMessage({ id: state.job, image: state.image, options: options() });
+  }, delay);
+}
+
+function showError(msg) { $("error").hidden = !msg; $("error").textContent = msg; }
+
+// ---------- loading images ----------
+async function loadBlob(blob, name) {
+  showError("");
+  try {
+    let bmp;
+    const isSvg = blob.type === "image/svg+xml" || /\.svg$/i.test(name);
+    if (isSvg || typeof createImageBitmap !== "function") {
+      const url = URL.createObjectURL(blob);
+      bmp = new Image();
+      bmp.src = url;
+      await bmp.decode();
+      URL.revokeObjectURL(url);
+    } else {
+      bmp = await createImageBitmap(blob);
+    }
+    let w = bmp.naturalWidth || bmp.width, h = bmp.naturalHeight || bmp.height;
+    if (!w || !h) { w = 1000; h = 1000; }
+    // SVGs are drawn large; photos are capped (about 1000-1600 px is plenty
+    // at 0.1 mm per pixel).
+    const k = isSvg ? 1600 / Math.max(w, h) : Math.min(1, 1600 / Math.max(w, h));
+    const cw = Math.max(1, Math.round(w * k)), ch = Math.max(1, Math.round(h * k));
+    const c = document.createElement("canvas");
+    c.width = cw; c.height = ch;
+    const g = c.getContext("2d", { willReadFrequently: true });
+    g.drawImage(bmp, 0, 0, cw, ch);
+    const id = g.getImageData(0, 0, cw, ch);
+    state.image = { width: cw, height: ch, data: id.data };
+    state.source = c;
+    state.name = (name.replace(/\.[a-z0-9]+$/i, "").replace(/[^A-Za-z0-9 _-]/g, "").trim() || "design").slice(0, 16);
+    $("name").value = state.name;
+    state.threadOverride = {};
+    state.zoom = 1; state.panX = 0; state.panY = 0; state.divider = 0.5;
+    state.design = null;
+    $("preview").hidden = false; $("side").hidden = false; $("layout").classList.add("loaded");
+    $("drop").querySelector("p").textContent = name;
+    sizeCanvas(); draw();
+    redigitize(0);
+  } catch (err) {
+    showError("That image couldn't be opened. Try a PNG, JPG, WebP or SVG.");
+  }
+}
+
+$("pick").onclick = () => $("file").click();
+$("file").onchange = () => { const f = $("file").files[0]; if (f) loadBlob(f, f.name); $("file").value = ""; };
+const drop = $("drop");
+drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
+drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+drop.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("over"); const f = e.dataTransfer.files[0]; if (f) loadBlob(f, f.name); });
+window.addEventListener("paste", (e) => { const f = [...(e.clipboardData?.files ?? [])].find((x) => x.type.startsWith("image/")); if (f) loadBlob(f, f.name || "pasted.png"); });
+
+for (const s of SAMPLES) {
+  const b = document.createElement("button");
+  b.type = "button"; b.className = "btn small"; b.textContent = s.name;
+  b.onclick = () => { $("width").value = $("widthR").value = s.widthMM; loadBlob(new Blob([s.svg], { type: "image/svg+xml" }), s.id + ".svg"); };
+  $("samples").append(b);
+}
+
+// ---------- settings ----------
+for (let n = 1; n <= 15; n++) $("colors").append(new Option(`${n} color${n > 1 ? "s" : ""}`, n));
+function applyDefaults() {
+  for (const k of NUMERIC) $(k).value = k === "trimJumps" ? 3 : DEFAULTS[k];
+  $("underlay").checked = true; $("ties").checked = true;
+}
+applyDefaults();
+const saved = store.get("settings", null);
+if (saved) {
+  for (const k of NUMERIC) if (saved[k] != null) $(k).value = saved[k];
+  for (const k of CHECKS) if (saved[k] != null) $(k).checked = saved[k];
+  if (saved.width) $("width").value = $("widthR").value = saved.width;
+  if (saved.colors != null) $("colors").value = saved.colors;
+}
+function saveSettings() {
+  const s = { width: +$("width").value, colors: +$("colors").value };
+  for (const k of NUMERIC) s[k] = +$(k).value;
+  for (const k of CHECKS) s[k] = $(k).checked;
+  store.set("settings", s);
+}
+$("widthR").oninput = () => { $("width").value = $("widthR").value; noteHeight(); saveSettings(); redigitize(350); };
+$("width").onchange = () => { $("width").value = clamp(+$("width").value || 100, 20, 400); $("widthR").value = $("width").value; noteHeight(); saveSettings(); redigitize(); };
+for (const k of [...NUMERIC, "colors"]) $(k).addEventListener("change", () => { saveSettings(); redigitize(); });
+for (const k of CHECKS) $(k).addEventListener("change", () => { $("removeHoles").disabled = !$("removeBg").checked; saveSettings(); redigitize(); });
+$("reset").onclick = () => { applyDefaults(); saveSettings(); redigitize(); };
+$("name").oninput = () => { state.name = $("name").value.replace(/[^A-Za-z0-9 _-]/g, "").slice(0, 16) || "design"; };
+
+function noteHeight() {
+  const s = state.design?.source;
+  if (!s) { $("heightNote").textContent = ""; return; }
+  const w = +$("width").value;
+  $("heightNote").textContent = `Height about ${Math.round((w * s.heightMM) / s.widthMM)} mm. Designs from 20 mm cap logos up to 400 mm jacket backs.`;
+}
+
+for (const [name, color] of FABRICS) {
+  const b = document.createElement("button");
+  b.type = "button"; b.className = "sw"; b.style.background = color; b.title = name; b.setAttribute("aria-label", name + " fabric");
+  b.setAttribute("aria-pressed", String(color === state.fabric));
+  b.onclick = () => { state.fabric = color; store.set("fabric", color); for (const x of $("fabrics").children) if (x.classList.contains("sw")) x.setAttribute("aria-pressed", String(x === b)); draw(); };
+  $("fabrics").append(b);
+}
+const custom = document.createElement("input");
+custom.type = "color"; custom.value = state.fabric; custom.title = "Custom fabric color"; custom.setAttribute("aria-label", "Custom fabric color");
+custom.style.cssText = "width:40px;height:34px;border:1px solid var(--line);border-radius:8px;padding:0;background:none";
+custom.oninput = () => { state.fabric = custom.value; store.set("fabric", custom.value); for (const x of $("fabrics").children) if (x.classList?.contains("sw")) x.setAttribute("aria-pressed", "false"); draw(); };
+$("fabrics").append(custom);
+
+// ---------- design with the user's thread colors ----------
+function threadColors() {
+  const d = state.design;
+  return d.colors.map((c, i) => state.threadOverride[i] ?? c.hex);
+}
+function designForExport() {
+  const d = state.design;
+  const cols = threadColors();
+  return { ...d, colors: d.colors.map((c, i) => ({ ...c, hex: cols[i], rgb: hexToRgb(cols[i]) })) };
+}
+const hexToRgb = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
+
+// ---------- output ----------
+function updateAll() {
+  const d = state.design;
+  const st = d.stats;
+  const h = Math.floor(st.minutes / 60), m = Math.round(st.minutes % 60);
+  const stats = [
+    ["Size", `${Math.round(d.widthMM)} × ${Math.round(d.heightMM)} mm`],
+    ["Stitches", st.stitches.toLocaleString()],
+    ["Colors", st.colors],
+    ["Trims", st.trims],
+    ["Sewing time", h ? `${h} h ${m} min` : `~${Math.max(1, m)} min`],
+  ];
+  $("stats").replaceChildren(...stats.map(([k, v]) => { const e = document.createElement("div"); e.className = "stat"; e.innerHTML = `<div class="k"></div><div class="v"></div>`; e.children[0].textContent = k; e.children[1].textContent = v; return e; }));
+  renderThreads();
+  noteHeight();
+  $("sim").value = 1000;
+  sizeCanvas();
+  draw();
+}
+
+function renderThreads() {
+  const d = state.design, cols = threadColors();
+  $("threads").replaceChildren(...d.colors.map((c, i) => {
+    const row = document.createElement("div");
+    row.className = "thread";
+    const n = document.createElement("span"); n.className = "n"; n.textContent = i + 1;
+    const inp = document.createElement("input"); inp.type = "color"; inp.value = cols[i]; inp.setAttribute("aria-label", `Thread ${i + 1} color`);
+    const t = document.createElement("div"); t.className = "t";
+    const b = nearestThread(hexToRgb(cols[i]), PEC_THREADS), j = nearestThread(hexToRgb(cols[i]), JEF_THREADS);
+    t.innerHTML = `<span class="mono"></span><small></small>`;
+    t.children[0].textContent = cols[i].toUpperCase();
+    t.children[1].textContent = `Brother ${b.name} · Janome ${j.name}`;
+    const s = document.createElement("span"); s.className = "muted mono"; s.style.fontSize = "12.5px"; s.textContent = c.stitches.toLocaleString();
+    inp.oninput = () => { state.threadOverride[i] = inp.value; t.children[0].textContent = inp.value.toUpperCase(); const nb = nearestThread(hexToRgb(inp.value), PEC_THREADS), nj = nearestThread(hexToRgb(inp.value), JEF_THREADS); t.children[1].textContent = `Brother ${nb.name} · Janome ${nj.name}`; draw(); };
+    row.append(n, inp, t, s);
+    return row;
+  }));
+}
+
+function files() {
+  const d = designForExport(), label = state.name || "design", base = label.replace(/\s+/g, "_");
+  return {
+    dst: { name: base + ".dst", data: writeDST(d, { label, trimJumps: +$("trimJumps").value || 3 }) },
+    pes: { name: base + ".pes", data: writePES(d, { label }) },
+    jef: { name: base + ".jef", data: writeJEF(d) },
+    exp: { name: base + ".exp", data: writeEXP(d, { trimJumps: +$("trimJumps").value || 3 }) },
+    txt: { name: base + "_threads.txt", data: colorSheet(d, label) },
+  };
+}
+function save(name, data, type = "application/octet-stream") {
+  const url = URL.createObjectURL(new Blob([data], { type }));
+  const a = document.createElement("a");
+  a.href = url; a.download = name;
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+$("dlAll").onclick = () => { if (!state.design) return; const f = files(); save((state.name || "design").replace(/\s+/g, "_") + "_embroidery.zip", zip(Object.values(f)), "application/zip"); };
+for (const b of document.querySelectorAll("[data-fmt]")) b.onclick = () => { if (!state.design) return; const f = files()[b.dataset.fmt]; save(f.name, f.data); };
+
+// ---------- preview ----------
+const cv = $("cv"), g = cv.getContext("2d");
+function sizeCanvas() {
+  const w = cv.parentElement.clientWidth || 600;
+  const dpr = Math.min(3, window.devicePixelRatio || 1);
+  const src = state.design?.source ?? (state.source ? { widthMM: state.source.width, heightMM: state.source.height } : { widthMM: 1, heightMM: 1 });
+  const aspect = clamp(src.heightMM / src.widthMM, 0.5, 1.4);
+  cv.width = Math.round(w * dpr); cv.height = Math.round(w * aspect * dpr);
+}
+window.addEventListener("resize", () => { sizeCanvas(); draw(); });
+
+function viewTransform() {
+  const d = state.design;
+  const s = d.source;
+  const W = cv.width, H = cv.height, margin = 0.08;
+  const scale = Math.min((W * (1 - 2 * margin)) / s.widthMM, (H * (1 - 2 * margin)) / s.heightMM) * state.zoom;
+  return { scale, ox: W / 2 + state.panX * cv.width, oy: H / 2 + state.panY * cv.height };
+}
+
+function drawFabric() {
+  g.fillStyle = state.fabric; g.fillRect(0, 0, cv.width, cv.height);
+  g.save(); g.globalAlpha = 0.08; g.strokeStyle = luminance(state.fabric) > 0.5 ? "#000" : "#fff"; g.lineWidth = 1;
+  const step = Math.max(4, cv.width / 160);
+  g.beginPath();
+  for (let x = -cv.height; x < cv.width; x += step) { g.moveTo(x, 0); g.lineTo(x + cv.height, cv.height); }
+  g.stroke(); g.restore();
+}
+const luminance = (h) => { const [r, gg, b] = hexToRgb(h); return (0.299 * r + 0.587 * gg + 0.114 * b) / 255; };
+
+function draw() {
+  if (!state.source) return;
+  if (!state.design) {
+    // Before the first result: just the picture.
+    g.fillStyle = state.fabric; g.fillRect(0, 0, cv.width, cv.height);
+    const k = Math.min(cv.width / state.source.width, cv.height / state.source.height) * 0.84;
+    g.drawImage(state.source, (cv.width - state.source.width * k) / 2, (cv.height - state.source.height * k) / 2, state.source.width * k, state.source.height * k);
+    return;
+  }
+  const d = state.design, { scale, ox, oy } = viewTransform();
+  const cols = threadColors();
+  const divX = state.divider * cv.width;
+  drawFabric();
+  // Right side: stitches.
+  g.save();
+  g.beginPath(); g.rect(divX, 0, cv.width - divX, cv.height); g.clip();
+  const limit = Math.round((+$("sim").value / 1000) * d.ops.length);
+  const tw = Math.max(1, 0.42 * scale);
+  g.lineCap = "round"; g.lineJoin = "round";
+  let prev = null, shown = 0;
+  const showJumps = $("showJumps").checked;
+  for (let i = 0; i < limit; i++) {
+    const [cmd, x, y, ci] = d.ops[i];
+    const X = ox + x * scale, Y = oy + y * scale;
+    if (cmd === CMD.STITCH && prev) {
+      g.strokeStyle = "rgba(0,0,0,0.28)"; g.lineWidth = tw * 1.15;
+      g.beginPath(); g.moveTo(prev[0], prev[1] + tw * 0.15); g.lineTo(X, Y + tw * 0.15); g.stroke();
+      g.strokeStyle = cols[ci]; g.lineWidth = tw;
+      g.beginPath(); g.moveTo(prev[0], prev[1]); g.lineTo(X, Y); g.stroke();
+      g.strokeStyle = "rgba(255,255,255,0.22)"; g.lineWidth = tw * 0.32;
+      g.beginPath(); g.moveTo(prev[0] - tw * 0.12, prev[1] - tw * 0.12); g.lineTo(X - tw * 0.12, Y - tw * 0.12); g.stroke();
+      shown++;
+    } else if (cmd === CMD.JUMP && prev && showJumps) {
+      g.save(); g.setLineDash([4, 4]); g.strokeStyle = "#e0245e"; g.lineWidth = 1.2; g.beginPath(); g.moveTo(prev[0], prev[1]); g.lineTo(X, Y); g.stroke(); g.restore();
+    }
+    if (cmd === CMD.STITCH || cmd === CMD.JUMP) prev = [X, Y];
+  }
+  g.restore();
+  // Left side: the original, at the same scale and place.
+  g.save();
+  g.beginPath(); g.rect(0, 0, divX, cv.height); g.clip();
+  const s = d.source, c = s.crop;
+  g.drawImage(state.source, c.x, c.y, c.w, c.h, ox + s.offsetX * scale, oy + s.offsetY * scale, s.widthMM * scale, s.heightMM * scale);
+  g.restore();
+  // Divider and handle.
+  g.fillStyle = "#2f5fd0"; g.fillRect(divX - 1.5, 0, 3, cv.height);
+  const r = 22 * (cv.width / cv.clientWidth || 1);
+  g.beginPath(); g.arc(divX, cv.height / 2, r, 0, Math.PI * 2); g.fillStyle = "#2f5fd0"; g.fill();
+  g.lineWidth = 3; g.strokeStyle = "#fff"; g.stroke();
+  g.beginPath(); g.moveTo(divX - r * 0.2, cv.height / 2 - r * 0.32); g.lineTo(divX - r * 0.48, cv.height / 2); g.lineTo(divX - r * 0.2, cv.height / 2 + r * 0.32);
+  g.moveTo(divX + r * 0.2, cv.height / 2 - r * 0.32); g.lineTo(divX + r * 0.48, cv.height / 2); g.lineTo(divX + r * 0.2, cv.height / 2 + r * 0.32); g.stroke();
+  const pct = Math.round((limit / d.ops.length) * 100);
+  $("simInfo").textContent = pct < 100 ? `${shown.toLocaleString()} of ${d.stats.stitches.toLocaleString()} stitches` : "";
+}
+
+$("sim").oninput = draw;
+$("showJumps").onchange = draw;
+$("zin").onclick = () => { state.zoom = Math.min(12, state.zoom * 1.5); draw(); };
+$("zout").onclick = () => { state.zoom = Math.max(1, state.zoom / 1.5); if (state.zoom === 1) { state.panX = 0; state.panY = 0; } draw(); };
+cv.addEventListener("wheel", (e) => { if (!state.design) return; e.preventDefault(); state.zoom = clamp(state.zoom * (e.deltaY < 0 ? 1.15 : 1 / 1.15), 1, 12); if (state.zoom === 1) { state.panX = 0; state.panY = 0; } draw(); }, { passive: false });
+
+let drag = null;
+cv.addEventListener("pointerdown", (e) => {
+  if (!state.design) return;
+  const rect = cv.getBoundingClientRect();
+  const x = (e.clientX - rect.left) / rect.width;
+  drag = Math.abs(x - state.divider) * rect.width < 30 || state.zoom === 1 ? { mode: "divider" } : { mode: "pan", x: e.clientX, y: e.clientY, px: state.panX, py: state.panY };
+  if (drag.mode === "divider") { state.divider = clamp(x, 0, 1); draw(); }
+  cv.setPointerCapture(e.pointerId);
+});
+cv.addEventListener("pointermove", (e) => {
+  if (!drag) return;
+  const rect = cv.getBoundingClientRect();
+  if (drag.mode === "divider") state.divider = clamp((e.clientX - rect.left) / rect.width, 0, 1);
+  else { state.panX = drag.px + (e.clientX - drag.x) / rect.width; state.panY = drag.py + (e.clientY - drag.y) / rect.height; }
+  draw();
+});
+cv.addEventListener("pointerup", () => { drag = null; });
+cv.addEventListener("pointercancel", () => { drag = null; });
+
+// Offline support.
+if ("serviceWorker" in navigator && location.protocol === "https:") navigator.serviceWorker.register("sw.js").catch(() => {});
+
+// Exposed for automated tests.
+window.__threadmark = { state, loadBlob, files };
+void hex;

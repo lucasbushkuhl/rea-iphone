@@ -94,6 +94,62 @@ video containing a lens glint.
 After GitHub Pages is enabled (below), Signal Sweep is at
 `https://<user>.github.io/rea-iphone/scanner/`.
 
+## Threadmark: image to embroidery file (web app)
+
+`stitch/` is **Threadmark**, an automatic embroidery digitizer. Drop in a
+logo or picture, set the width, and download machine files. It runs entirely
+in the browser (in a Web Worker), so the image never leaves your device.
+
+**What it does, step by step**
+
+1. **Finds the design.** It leaves out transparent pixels and a plain
+   background color: the color that owns most of the border. By default it
+   also leaves out that color inside letters and shapes. The design is
+   cropped and centered.
+2. **Picks thread colors.** K-means in CIE Lab, either automatic or a fixed
+   count. Similar shades are merged. In-between colors from anti-aliasing or
+   JPEG ringing are folded into the colors they sit between.
+3. **Cleans up.** A majority filter removes jagged edges. Specks below the
+   smallest stitchable area (0.8 mm²) are absorbed by their neighbors.
+4. **Chooses a stitch type per shape.** A distance transform measures stroke
+   width:
+   - **Satin** for shapes up to 7 mm wide. Each shape is split into sections
+     whose stitches run across the local stroke direction, taken from a
+     structure tensor, so rings, arcs and letters turn.
+   - **Tatami fill** for wider shapes: 0.4 mm rows of 3.5 mm stitches, with
+     each row offset from the last. The fill angle is the one that needs the
+     fewest sections.
+5. **Underlay and compensation.** A crossing lattice goes under fills and a
+   zigzag under satins over 1.6 mm. Pull compensation (0.2 mm) stretches each
+   row past the edge so neighboring shapes meet.
+6. **Sewing order.** Colors are sewn largest first, then the nearest shape
+   next. Moves under 3 mm are sewn as nested 1.5 mm stitches. Longer moves
+   get **tie-off → trim → jump → tie-in**, so every trim is safe to cut.
+
+Satin density is measured between needle points on the same side; fill
+density is measured between rows. Both default to 0.4 mm, and every value is
+adjustable.
+
+| Format | Machines | Notes |
+| --- | --- | --- |
+| DST | Tajima, Barudan, SWF, Ricoma, Happy, most commercial | Standard 512-byte header. Trims are written as N jumps in a row (default 3, adjustable). |
+| PES | Brother, Baby Lock | Version 1 with a PEC block: nearest Brother thread per color, trim flags, and a 48×38 thumbnail per color. |
+| JEF | Janome | Smallest fitting hoop, nearest Janome thread per color. |
+| EXP | Melco, Bernina | Jump and color codes; trims as N jumps, like DST. |
+
+"Download all" gives a ZIP of all four files plus a thread sheet: colors in
+sewing order, stitch counts and thread length. The preview draws every stitch
+on your fabric color, with a before/after divider, zoom, a sew-out slider and
+optional jump lines. It also shows the stitch count, trims and estimated
+sewing time.
+
+Tests decode every format with an independent reader and check that the
+result matches the stitch plan exactly. An end-to-end test digitizes a sample
+in headless Chromium and downloads the ZIP.
+
+After GitHub Pages is enabled (below), Threadmark is at
+`https://<user>.github.io/rea-iphone/stitch/`.
+
 ## Use it on your iPhone (web app, no App Store)
 
 The static analysis also runs as a **web app you add to your home screen**.

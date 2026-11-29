@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Threadmark</title>
+<meta name="description" content="Turn a logo or picture into an embroidery file: thread colors, satin and tatami stitches, underlay, ties and trims, with a real stitch preview. DST, PES, JEF and EXP. Runs on your device; nothing is uploaded.">
+<meta name="theme-color" content="#f5f6f8" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#101318" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Threadmark">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
+<style>
+:root {
+  --bg: #f5f6f8; --panel: #ffffff; --panel2: #eef1f5; --ink: #15191f; --muted: #5d6673; --line: #dde2e9;
+  --accent: #2f5fd0; --accent-ink: #ffffff; --accent-soft: #e8eefc; --alert: #c62f2f; --ok: #237a45;
+  --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+  --gl: max(16px, env(safe-area-inset-left, 0px)); --gr: max(16px, env(safe-area-inset-right, 0px));
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #101318; --panel: #171b22; --panel2: #1f2530; --ink: #e8ecf2; --muted: #95a0ae; --line: #2a313d; --accent: #6d93f2; --accent-ink: #0b1020; --accent-soft: #1c2742; --alert: #ff7a7a; --ok: #63c98a; color-scheme: dark; }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html { -webkit-text-size-adjust: 100%; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.45 var(--sans); padding: env(safe-area-inset-top, 0px) var(--gr) calc(28px + env(safe-area-inset-bottom, 0px)) var(--gl); }
+.wrap { max-width: 1080px; margin-inline: auto; }
+h1 { font-size: 26px; line-height: 1.15; margin: 4px 0 6px; letter-spacing: -0.01em; }
+h2 { font-size: 12px; letter-spacing: 0.12em; text-transform: uppercase; color: var(--muted); font-weight: 650; margin: 0; }
+p { margin: 0; }
+.muted { color: var(--muted); }
+.mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+header.top { display: flex; align-items: center; gap: 10px; padding-block: 14px 6px; }
+.brand { display: flex; align-items: center; gap: 9px; font: 750 17px var(--sans); margin-right: auto; }
+.brand img { width: 30px; height: 30px; border-radius: 8px; }
+.pill { font: 600 12px var(--sans); color: var(--muted); background: var(--panel2); border-radius: 999px; padding: 4px 10px; white-space: nowrap; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 16px; display: grid; gap: 12px; min-width: 0; }
+.btn { appearance: none; border: 1px solid var(--line); background: var(--panel2); color: var(--ink); cursor: pointer; border-radius: 11px; padding: 10px 14px; min-height: 44px; font: 650 15px var(--sans); display: inline-flex; align-items: center; justify-content: center; gap: 8px; white-space: nowrap; text-decoration: none; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.btn.small { min-height: 34px; padding: 5px 11px; font-size: 13.5px; }
+.btn:disabled { opacity: 0.5; cursor: default; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.drop { border: 2px dashed color-mix(in srgb, var(--accent) 55%, transparent); background: var(--accent-soft); border-radius: 18px; padding: 28px 16px; display: grid; justify-items: center; gap: 12px; text-align: center; }
+.drop.over { border-style: solid; }
+.drop .ic { width: 58px; height: 58px; border-radius: 50%; display: grid; place-items: center; background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); }
+.samples { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
+.layout { display: grid; gap: 14px; margin-top: 14px; }
+@media (min-width: 900px) { .layout.loaded { grid-template-columns: minmax(0, 1.35fr) minmax(320px, 1fr); align-items: start; } .side { position: sticky; top: 12px; } }
+.stage { position: relative; border-radius: 14px; overflow: hidden; background: var(--panel2); touch-action: none; user-select: none; -webkit-user-select: none; }
+.stage canvas { display: block; width: 100%; height: auto; }
+.stage .zoom { position: absolute; right: 10px; top: 10px; display: grid; gap: 6px; }
+.stage .zoom button { width: 40px; height: 40px; border-radius: 12px; border: 1px solid var(--line); background: color-mix(in srgb, var(--panel) 92%, transparent); color: var(--ink); font: 700 20px var(--sans); cursor: pointer; }
+.stage .busy { position: absolute; left: 10px; top: 10px; }
+.cap { display: flex; justify-content: space-between; font: 650 11.5px var(--mono); letter-spacing: 0.14em; text-transform: uppercase; color: var(--muted); }
+.cap b { color: var(--accent); font-weight: 650; }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(92px, 1fr)); gap: 8px; }
+.stat { background: var(--panel2); border-radius: 12px; padding: 9px 11px; }
+.stat .k { font-size: 11.5px; color: var(--muted); }
+.stat .v { font: 700 17px var(--sans); font-variant-numeric: tabular-nums; }
+label.field { display: grid; gap: 5px; font-size: 13.5px; color: var(--muted); }
+input[type=number], select { width: 100%; font: 16px/1.3 var(--sans); color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 9px 11px; }
+input[type=range] { width: 100%; accent-color: var(--accent); }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.check { display: flex; align-items: center; gap: 10px; font-size: 14.5px; }
+.check input { width: 20px; height: 20px; accent-color: var(--accent); }
+.fabrics { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.sw { width: 34px; height: 34px; border-radius: 50%; border: 2px solid var(--line); cursor: pointer; padding: 0; }
+.sw[aria-pressed=true] { outline: 3px solid var(--accent); outline-offset: 2px; }
+details > summary { cursor: pointer; font-weight: 650; list-style: none; }
+details > summary::before { content: "▸ "; color: var(--muted); }
+details[open] > summary::before { content: "▾ "; }
+.threads { display: grid; gap: 6px; }
+.thread { display: grid; grid-template-columns: 22px 38px 1fr auto; gap: 10px; align-items: center; padding: 6px 4px; border-bottom: 1px solid var(--line); }
+.thread:last-child { border-bottom: 0; }
+.thread input[type=color] { width: 38px; height: 30px; padding: 0; border: 1px solid var(--line); border-radius: 8px; background: none; cursor: pointer; }
+.thread .n { font: 700 13px var(--mono); color: var(--muted); text-align: right; }
+.thread .t { font-size: 13.5px; min-width: 0; }
+.thread .t small { display: block; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.err { color: var(--alert); font-weight: 600; }
+.formats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+.note { font-size: 13px; color: var(--muted); }
+footer { margin-top: 22px; font-size: 13px; color: var(--muted); text-align: center; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <div class="brand"><img src="icons/icon-192.png" alt="">Threadmark</div>
+    <span class="pill">On-device · nothing uploaded</span>
+  </header>
+
+  <section id="intro">
+    <h1>Turn an image into an embroidery file</h1>
+    <p class="muted">Thread colors, satin and tatami stitches, underlay, ties and trims are done for you. Check the stitches, then download DST, PES, JEF and EXP.</p>
+  </section>
+
+  <div class="layout" id="layout">
+    <div class="main" style="display:grid;gap:14px;min-width:0">
+      <div class="drop" id="drop">
+        <div class="ic"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V4M7.5 8.5 12 4l4.5 4.5"/><path d="M4 15v3.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V15"/></svg></div>
+        <button class="btn primary" id="pick" type="button">Choose an image</button>
+        <p class="muted">PNG, JPG, WebP or SVG. Logos with flat colors work best.</p>
+        <div class="samples" id="samples"><span class="muted" style="font-size:13px;align-self:center">Or try:</span></div>
+        <input type="file" id="file" accept="image/png,image/jpeg,image/webp,image/svg+xml,image/gif,image/bmp,.svg" hidden>
+      </div>
+
+      <div class="panel" id="preview" hidden>
+        <div class="cap"><span>Your image</span><b>Stitch preview</b></div>
+        <div class="stage" id="stage">
+          <canvas id="cv" width="800" height="800" aria-label="Stitch preview. Drag the divider to compare with your image."></canvas>
+          <div class="zoom"><button type="button" id="zin" aria-label="Zoom in">+</button><button type="button" id="zout" aria-label="Zoom out">−</button></div>
+          <span class="pill busy" id="busy" hidden>Digitizing…</span>
+        </div>
+        <label class="field">Sew-out <input type="range" id="sim" min="0" max="1000" value="1000" aria-label="Sew-out progress"></label>
+        <div class="row"><label class="check"><input type="checkbox" id="showJumps"> Show jumps</label><span class="muted" id="simInfo" style="margin-left:auto;font-size:13px"></span></div>
+        <div class="stats" id="stats"></div>
+        <p class="err" id="error" hidden></p>
+      </div>
+    </div>
+
+    <div class="side" id="side" style="display:grid;gap:14px;min-width:0" hidden>
+      <div class="panel">
+        <h2>Size and colors</h2>
+        <label class="field">Width (mm)
+          <div class="row" style="flex-wrap:nowrap"><input type="range" id="widthR" min="20" max="400" step="1" value="100"><input type="number" id="width" min="20" max="400" step="1" value="100" style="width:96px"></div>
+        </label>
+        <p class="note" id="heightNote"></p>
+        <div class="grid2">
+          <label class="field">Thread colors
+            <select id="colors"><option value="0">Automatic</option></select>
+          </label>
+          <label class="field">Design name
+            <input type="text" id="name" maxlength="16" style="font:16px var(--sans);padding:9px 11px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink);width:100%">
+          </label>
+        </div>
+        <label class="check"><input type="checkbox" id="removeBg" checked> Leave out the background</label>
+        <label class="check"><input type="checkbox" id="removeHoles" checked> Also inside letters and shapes</label>
+        <div class="field">Fabric color (preview)
+          <div class="fabrics" id="fabrics"></div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <details>
+          <summary>Stitch settings</summary>
+          <div style="display:grid;gap:12px;margin-top:12px">
+            <div class="grid2">
+              <label class="field">Fill density (mm) <input type="number" id="fillSpacing" min="0.3" max="1" step="0.05" value="0.4"></label>
+              <label class="field">Fill stitch length (mm) <input type="number" id="fillStitch" min="2" max="6" step="0.1" value="3.5"></label>
+              <label class="field">Satin density (mm) <input type="number" id="satinSpacing" min="0.3" max="1" step="0.05" value="0.4"></label>
+              <label class="field">Satin up to (mm wide) <input type="number" id="satinMaxWidth" min="0" max="10" step="0.5" value="7"></label>
+              <label class="field">Pull compensation (mm) <input type="number" id="pullComp" min="0" max="0.6" step="0.05" value="0.2"></label>
+              <label class="field">Trim moves over (mm) <input type="number" id="nestMax" min="0" max="10" step="0.5" value="3"></label>
+              <label class="field">Jumps per trim (DST/EXP) <input type="number" id="trimJumps" min="1" max="8" step="1" value="3"></label>
+              <label class="field">Smallest shape (mm²) <input type="number" id="minArea" min="0.2" max="10" step="0.2" value="0.8"></label>
+            </div>
+            <label class="check"><input type="checkbox" id="underlay" checked> Underlay</label>
+            <label class="check"><input type="checkbox" id="ties" checked> Tie-in and tie-off stitches</label>
+            <p class="note">Density is the distance between rows (fills) or between needle points on one side (satins). 0.4 mm is normal; use 0.5 mm on light knits. Moves shorter than the trim length are sewn as small nested stitches; longer ones get tie-off, trim, jump, tie-in.</p>
+            <button class="btn small" type="button" id="reset">Restore defaults</button>
+          </div>
+        </details>
+      </div>
+
+      <div class="panel">
+        <h2>Threads, in sewing order</h2>
+        <div class="threads" id="threads"></div>
+        <p class="note">Tap a swatch to change a thread color. PES and JEF files get the nearest Brother and Janome thread; DST and EXP carry no colors, so thread the machine in this order.</p>
+      </div>
+
+      <div class="panel">
+        <h2>Download</h2>
+        <button class="btn primary" type="button" id="dlAll">Download all formats (ZIP)</button>
+        <div class="formats">
+          <button class="btn small" type="button" data-fmt="dst">DST</button>
+          <button class="btn small" type="button" data-fmt="pes">PES</button>
+          <button class="btn small" type="button" data-fmt="jef">JEF</button>
+          <button class="btn small" type="button" data-fmt="exp">EXP</button>
+        </div>
+        <p class="note"><b>DST</b> Tajima, Barudan, SWF, Ricoma, Happy and most commercial machines. <b>PES</b> Brother and Baby Lock. <b>JEF</b> Janome. <b>EXP</b> Melco and Bernina. The design is centered, ready to place in your hoop.</p>
+      </div>
+    </div>
+  </div>
+
+  <footer>Threadmark runs entirely in your browser. Sew a test on scrap fabric with your stabilizer before the real thing.</footer>
+</div>
+<script type="module" src="app.js"></script>
+</body>
+</html>
