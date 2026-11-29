@@ -712,7 +712,8 @@ class Plan {
   // Short forward-and-back stitches that knot the thread.
   tieAt(p, toward) {
     if (!this.o.ties) return;
-    const L = this.o.tieLength, d = Math.hypot(toward[0] - p[0], toward[1] - p[1]) || 1;
+    if (Math.hypot(toward[0] - p[0], toward[1] - p[1]) < 1e-6) toward = [p[0] + 1, p[1]]; // no direction: any will do
+    const L = this.o.tieLength, d = Math.hypot(toward[0] - p[0], toward[1] - p[1]);
     const q = [p[0] + ((toward[0] - p[0]) / d) * L, p[1] + ((toward[1] - p[1]) / d) * L];
     const m = this.mode; this.mode = "tie";
     this.push(CMD.STITCH, q); this.push(CMD.STITCH, p); this.push(CMD.STITCH, q); this.push(CMD.STITCH, p);
@@ -777,7 +778,15 @@ function sewChains(plan, chains, scan, kind) {
     if (!segs.length) continue;
     const first = segs[0];
     const pens = []; // satin needle points, for short stitching
-    plan.moveTo(plan.mm(scan.toXY(first.ua, first.v)), plan.mm(scan.toXY(first.ub, first.v)));
+    // The tie-in heads toward the first needle point that isn't the start
+    // (a run at a shape's tip can be a single point).
+    const a0 = plan.mm(scan.toXY(first.ua, first.v));
+    let toward = null;
+    for (let k = 0; k < segs.length && !toward; k++) for (const u of [segs[k].ua, segs[k].ub]) {
+      const q = plan.mm(scan.toXY(u, segs[k].v));
+      if (Math.hypot(q[0] - a0[0], q[1] - a0[1]) > 0.2) { toward = q; break; }
+    }
+    plan.moveTo(a0, toward ?? [a0[0] + 1, a0[1]]);
     segs.forEach((seg, k) => {
       let { ua, ub } = seg;
       const { v, row } = seg;
@@ -793,15 +802,17 @@ function sewChains(plan, chains, scan, kind) {
         const back = pens.length >= 2 ? pens[pens.length - 2] : null;
         if (back && Math.hypot(endP[0] - back[0], endP[1] - back[1]) < o.satinSpacing * 0.45) ub = ua + (ub - ua) * 0.62;
         // Needle only at the two edges: consecutive strokes zigzag across.
-        // Where a chain steps to a run whose near end is offset (rows cutting
-        // a curve at a slant), going straight to the far edge would be a long
-        // diagonal float; the needle steps to this stroke's start first.
-        const e0 = plan.mm(scan.toXY(ub, v)), s0 = plan.mm(scan.toXY(ua, v));
-        if (k === 0 || Math.hypot(e0[0] - plan.pen[0], e0[1] - plan.pen[1]) > o.satinMaxStitch + 0.3) { plan.stitch(s0); if (k === 0) pens.push(s0); }
+        if (k === 0) { const s0 = plan.mm(scan.toXY(ua, v)); plan.stitch(s0); pens.push(s0); }
+        else {
+          // A stroke that starts well away from the last one (the chain steps
+          // along a curved edge) gets a needle point at its start, so the
+          // step doesn't add to the stroke's length.
+          const s0 = plan.mm(scan.toXY(ua, v));
+          if (Math.hypot(s0[0] - plan.pen[0], s0[1] - plan.pen[1]) > 1.5) plan.stitch(s0);
+        }
         const n = Math.max(1, Math.ceil(Math.abs(ub - ua) / (o.satinMaxStitch / cell)));
         // Split strokes stagger their split points: odd rows split at the
-        // midpoints between the even rows' points (n pieces, the outer two
-        // half length), so no piece is longer than the split length.
+        // half steps, which takes one more point (no part longer than 1/n).
         const off = n > 1 && row % 2 ? 0.5 : 0;
         for (let i = 1; i < n + (off ? 1 : 0); i++) plan.stitch(plan.mm(scan.toXY(ua + ((ub - ua) * (i - off)) / n, v)));
         const e = plan.mm(scan.toXY(ub, v));
@@ -1037,11 +1048,17 @@ export function digitize(image, options = {}) {
     crop.x -= P * k; crop.y -= P * k; crop.w += 2 * P * k; crop.h += 2 * P * k; crop.x2 = crop.x + crop.w; crop.y2 = crop.y + crop.h;
   }
   // 2. Working grid.
-  const widthMM = Math.max(10, Math.min(400, o.widthMM));
-  const heightMM = (widthMM * crop.h) / crop.w;
+  let widthMM = Math.max(10, Math.min(400, o.widthMM));
+  let heightMM = (widthMM * crop.h) / crop.w;
+  // The height is capped like the width: a very tall image would otherwise
+  // become meters of stitching.
+  if (heightMM > 400) { widthMM *= 400 / heightMM; heightMM = 400; }
   let cell = Math.max(0.1, widthMM / 1400, heightMM / 1600);
-  const gw = Math.max(8, Math.round(widthMM / cell)), gh = Math.max(8, Math.round(heightMM / cell));
-  cell = widthMM / gw;
+  const gw = Math.max(8, Math.round(widthMM / cell));
+  // The cell fits the width exactly, and the height keeps the aspect ratio.
+  // A sliver under 8 cells wide is widened to 8 (as a flat one is made taller).
+  if (gw * cell > widthMM + cell) widthMM = gw * cell; else cell = widthMM / gw;
+  const gh = Math.max(8, Math.round(heightMM / cell));
   const img = resample(image, crop.x, crop.y, crop.w, crop.h, gw, gh);
   const mask = o.removeBackground || hasTransparency(img) ? designMask(img, bgLab, 9, o.removeHoles) : new Uint8Array(gw * gh).fill(1);
 
@@ -1061,6 +1078,7 @@ export function digitize(image, options = {}) {
     ({ ids, comps } = components(labels, gw, gh));
     dist = distanceField(ids, gw, gh);
   }
+  if (!comps.length) throw new Error("Nothing to stitch: every detail is too small to sew at this size. Make the design larger or lower the smallest shape setting.");
 
   const pcPx = o.pullComp / cell;
   const extend = (rows) => { for (const runs of rows) for (const r of runs) { r.u0 -= pcPx; r.u1 += pcPx; } return rows; };
@@ -1375,7 +1393,8 @@ export function digitize(image, options = {}) {
     avail.delete(next);
     sewShape(comps[next]);
     sewn[next] = 1; done++;
-    for (const r of above[next]) if (--remaining[r] === 0) avail.add(r);
+    // (A shape released early from a layering cycle is already sewn.)
+    for (const r of above[next]) if (--remaining[r] === 0 && !sewn[r]) avail.add(r);
   }
 
   if (patch && o.cutLine) {
