@@ -694,9 +694,14 @@ function skeletonPath(comp, ids, w, start) {
 
 // ---------- the stitch list ----------
 class Plan {
-  constructor(opts, cell) { this.o = opts; this.cell = cell; this.ops = []; this.pen = null; this.tied = false; this.cut = true; this.colorIndex = -1; this.route = null; }
+  constructor(opts, cell) { this.o = opts; this.cell = cell; this.ops = []; this.pen = null; this.tied = false; this.cut = true; this.colorIndex = -1; this.route = null; this.tag = -1; this.mode = ""; }
   mm(p) { return [p[0] * this.cell, p[1] * this.cell]; }
-  push(cmd, p) { this.ops.push([cmd, p[0], p[1], this.colorIndex]); if (cmd !== CMD.TRIM && cmd !== CMD.COLOR) this.pen = p; }
+  push(cmd, p) {
+    const op = [cmd, p[0], p[1], this.colorIndex];
+    if (this.o.trace) op.push(this.tag, this.mode); // benchmark: which shape, and travel/tie stitches
+    this.ops.push(op);
+    if (cmd !== CMD.TRIM && cmd !== CMD.COLOR) this.pen = p;
+  }
   stitch(p) {
     if (this.pen && Math.hypot(p[0] - this.pen[0], p[1] - this.pen[1]) < 0.05) return;
     this.push(CMD.STITCH, p);
@@ -706,7 +711,9 @@ class Plan {
     if (!this.o.ties) return;
     const L = this.o.tieLength, d = Math.hypot(toward[0] - p[0], toward[1] - p[1]) || 1;
     const q = [p[0] + ((toward[0] - p[0]) / d) * L, p[1] + ((toward[1] - p[1]) / d) * L];
+    const m = this.mode; this.mode = "tie";
     this.push(CMD.STITCH, q); this.push(CMD.STITCH, p); this.push(CMD.STITCH, q); this.push(CMD.STITCH, p);
+    this.mode = m;
   }
   lastDirFrom() {
     for (let i = this.ops.length - 2; i >= 0; i--) {
@@ -729,9 +736,11 @@ class Plan {
     if (!this.pen || this.cut) { this.push(CMD.JUMP, p); this.tieAt(p, next); this.tied = true; this.cut = false; return; }
     const d = Math.hypot(p[0] - this.pen[0], p[1] - this.pen[1]);
     if (d < 0.25) return;
-    if (d <= this.o.nestMax) { this.runTo(p, this.o.nestStitch); return; }
+    this.mode = "travel";
+    if (d <= this.o.nestMax) { this.runTo(p, this.o.nestStitch); this.mode = ""; return; }
     const path = d <= this.o.branchMax ? this.route?.(this.pen, p) : null;
-    if (path) { for (const q of path.slice(1)) this.runTo(q, 2.2); this.branches = (this.branches ?? 0) + 1; return; }
+    if (path) { for (const q of path.slice(1)) this.runTo(q, 2.2); this.branches = (this.branches ?? 0) + 1; this.mode = ""; return; }
+    this.mode = "";
     this.tieOff();
     this.push(CMD.TRIM, this.pen);
     this.push(CMD.JUMP, p);
@@ -1310,6 +1319,7 @@ export function digitize(image, options = {}) {
 
   function sewShape(c) {
     plan.ownArea = null;
+    plan.tag = c.id;
     if (c.type === "run") { sewRun(plan, skeletonPath(c, ids, gw, penPx()), o.runStitch, o.bean); return; }
     if (c.type === "satin") { plan.ownArea = (x, y) => ids[y * gw + x] === c.id; sewSatinShape(c, ids, dist, o.underlay); return; }
     const inside = inFill(c);
@@ -1397,7 +1407,7 @@ export function digitize(image, options = {}) {
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   for (const op of plan.ops) { if (op[1] < minX) minX = op[1]; if (op[1] > maxX) maxX = op[1]; if (op[2] < minY) minY = op[2]; if (op[2] > maxY) maxY = op[2]; }
   const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
-  const ops = plan.ops.map(([cmd, x, y, ci]) => [cmd, round1(x - cx), round1(y - cy), ci]);
+  const ops = plan.ops.map(([cmd, x, y, ci, ...tr]) => [cmd, round1(x - cx), round1(y - cy), ci, ...tr]);
   if (o.returnToOrigin) {
     // Professional files end where they began (worksheets show End X/Y 0).
     const end = ops.pop();
@@ -1408,6 +1418,9 @@ export function digitize(image, options = {}) {
   design.stats.branches = plan.branches ?? 0;
   design.source = { crop, widthMM, heightMM, offsetX: -cx, offsetY: -cy };
   design.timeMs = Date.now() - t0;
+  // Benchmark/debug: the working grid and shapes, so a checker can verify
+  // where every stitch lands (ops then carry [.., shapeId, mode]).
+  if (o.trace) design.trace = { cell, gw, gh, ids, dist, blendA, blendB, comps: comps.map((c) => ({ label: c.label, type: c.type, area: c.area, widthMM: c.widthMM })), offsetX: -cx, offsetY: -cy };
   return design;
 }
 
