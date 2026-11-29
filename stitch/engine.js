@@ -1022,6 +1022,17 @@ function patchBand(designPx, w, h, cell, marginMM, borderMM) {
 export function digitize(image, options = {}) {
   const preset = FABRICS[options.fabric ?? DEFAULTS.fabric] ?? {};
   const o = { ...DEFAULTS, ...preset, ...options };
+  // Settings are clamped to sewable ranges; anything not a number falls back
+  // to the material's or the default value (a cleared field must never hang
+  // the digitizer or drop stitches).
+  const RANGES = { widthMM: [10, 400], fillSpacing: [0.15, 2], fillStitch: [1.5, 7], satinSpacing: [0.2, 2], satinMaxWidth: [0, 12], satinMaxStitch: [3, 10],
+    satinMinWidth: [0.5, 3], runMaxWidth: [0, 3], runStitch: [0.8, 5], underlaySpacing: [0.8, 6], underlayStitch: [1.5, 7], pullComp: [0, 1], underlap: [0, 3],
+    layerUnder: [0, 400], tieLength: [0.3, 1.5], nestMax: [0, 10], nestStitch: [0.8, 3], branchMax: [0, 100], minArea: [0.1, 50], patchMargin: [0.5, 15], patchBorder: [1.5, 10], colors: [0, 15] };
+  for (const [k, [lo, hi]] of Object.entries(RANGES)) {
+    let v = Number(o[k]);
+    if (!Number.isFinite(v)) v = preset[k] ?? DEFAULTS[k];
+    o[k] = Math.min(hi, Math.max(lo, v));
+  }
   const t0 = Date.now();
 
   // 1. Find the design on a coarse copy and crop to it.

@@ -254,7 +254,7 @@ export function checkDesign(design, image, options = {}) {
     // Size: within the requested width (the basting box and knockdown sit
     // outside the design on purpose).
     const asked = Math.max(10, Math.min(400, o.widthMM));
-    const extra = (o.baste ? 10.5 : 0) + (o.knockdown ? 4.5 : 0) + 1.2;
+    const extra = (o.baste ? 10.5 : 0) + (o.knockdown ? 6.5 : 0) + 1.2; // knockdown: 3 mm each side
     if (design.widthMM > asked + extra) bad(`width ${design.widthMM} mm for ${asked} mm asked`);
     if (design.heightMM > 400 + extra) bad(`height ${design.heightMM} mm: larger than any hoop`);
   }
@@ -280,7 +280,7 @@ export function checkDesign(design, image, options = {}) {
     // How far each kind of stitching may sit from the artwork: design
     // stitches on it (a nested move may cut across up to nestMax); the
     // knockdown 2 mm past it; patch stitches within margin + border.
-    const allowOff = (kind) => (kind === "baste" ? Infinity : kind === "knockdown" ? 2 + 1.7 + pixTol : kind === "design" ? tol + nest / 2 : o.patchMargin + o.patchBorder + 2.6 + pixTol);
+    const allowOff = (kind) => (kind === "baste" ? Infinity : kind === "knockdown" ? 3 + 3.5 + pixTol /* 3 mm margin; also covers small bare holes inside the design */ : kind === "design" ? tol + nest / 2 : o.patchMargin + o.patchBorder + 2.6 + pixTol);
     let farthest = 0, farAt = -1, bareRuns = 0, worstBare = 0, worstAt = -1;
     let bare = 0; // length of the current stretch of thread over bare fabric
     pen = null;
