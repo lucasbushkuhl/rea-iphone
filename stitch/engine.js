@@ -698,7 +698,7 @@ class Plan {
   mm(p) { return [p[0] * this.cell, p[1] * this.cell]; }
   push(cmd, p) {
     const op = [cmd, p[0], p[1], this.colorIndex];
-    if (this.o.trace) op.push(this.tag, this.mode); // benchmark: which shape, and travel/tie stitches
+    if (this.o.trace) op.push(this.tag, this.mode || (this.laying ? "" : "under")); // benchmark: which shape; travel/tie/underlay stitches
     this.ops.push(op);
     // Top stitching (not underlay, travel or ties) is recorded where it
     // lands, so later travel knows which fabric is already covered.
@@ -738,6 +738,8 @@ class Plan {
   // a hidden route, "branching"); anything else gets tie-off, trim, jump,
   // tie-in. Hops under 0.5 mm (across a seam) are always sewn.
   moveTo(p, next) {
+    const entering = this.entering;
+    this.entering = false;
     if (!this.pen || this.cut) { this.push(CMD.JUMP, p); this.tieAt(p, next); this.tied = true; this.cut = false; return; }
     const d = Math.hypot(p[0] - this.pen[0], p[1] - this.pen[1]);
     if (d < 0.25) return;
@@ -750,7 +752,7 @@ class Plan {
       this.mode = "";
       return;
     }
-    if (this.o.trace) (this.trimLog ??= []).push({ shape: this.tag, from: this.pen, to: p, d });
+    if (this.o.trace) (this.trimLog ??= []).push({ shape: this.tag, from: this.pen, to: p, d, entry: entering });
     this.tieOff();
     this.push(CMD.TRIM, this.pen);
     this.push(CMD.JUMP, p);
@@ -1389,6 +1391,7 @@ export function digitize(image, options = {}) {
     plan.ownArea = null;
     plan.tag = c.id;
     plan.layLabel = c.label + 1;
+    plan.entering = true;
     if (c.type === "run") { plan.laying = true; sewRun(plan, skeletonPath(c, ids, gw, penPx()), o.runStitch, o.bean); plan.laying = false; return; }
     if (c.type === "satin") { plan.ownArea = (x, y) => ids[y * gw + x] === c.id; sewSatinShape(c, ids, dist, o.underlay); return; }
     const inside = inFill(c);

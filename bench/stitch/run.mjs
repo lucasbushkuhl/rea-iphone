@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Threadmark sewing-order/pathing benchmark.
 //
-//   node bench/stitch/run.mjs [--json out.json] [--only id,id] [--compare base.json] [--runs n]
+//   node bench/stitch/run.mjs [--json out.json] [--only id,id] [--compare base.json] [--runs n] [--opts '{"k":v}']
 //
 // Rasterizes each design in bench/stitch/designs.mjs with headless Chromium
 // (cached), digitizes it, and reports trims, jumps, stops, color revisits,
@@ -64,7 +64,7 @@ const results = [];
 for (const D of list) {
   // Runtime: best of --runs (other load on the machine only adds time).
   let d, ms = Infinity;
-  for (let k = 0; k < (+arg("--runs") || 1); k++) { const t = Date.now(); d = digitize(images.get(D.id), { ...D.opts, trace: true }); ms = Math.min(ms, Date.now() - t); }
+  for (let k = 0; k < (+arg("--runs") || 1); k++) { const t = Date.now(); d = digitize(images.get(D.id), { ...D.opts, ...JSON.parse(arg("--opts") ?? "{}"), trace: true }); ms = Math.min(ms, Date.now() - t); }
   const a = analyze(d);
   const s = d.stats;
   results.push({
