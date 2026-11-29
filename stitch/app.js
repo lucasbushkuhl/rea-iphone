@@ -29,26 +29,42 @@ const state = {
 };
 
 // ---------- worker ----------
-let worker = null;
+let worker = null, running = false;
 function getWorker() {
   if (!worker) {
     worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
     worker.onmessage = (e) => {
       if (e.data.id !== state.job) return;
+      running = false;
       $("busy").hidden = true;
-      if (e.data.error) { showError(e.data.error); return; }
+      if (e.data.error) { showError(e.data.error); setDesign(null); return; }
       showError("");
-      state.design = e.data.design;
-      updateAll();
+      setDesign(e.data.design);
     };
-    worker.onerror = (e) => { $("busy").hidden = true; showError("The digitizer stopped: " + (e.message || "unknown error")); };
+    worker.onerror = (e) => { running = false; $("busy").hidden = true; showError("The digitizer stopped: " + (e.message || "unknown error")); setDesign(null); };
   }
   return worker;
 }
+// A job still running is for settings that have changed since: stop it
+// rather than wait for it (each one can take seconds).
+function stopWorker() { if (worker && running) { worker.terminate(); worker = null; running = false; } }
 
+// A setting as a number inside its field's limits; empty or invalid values
+// fall back to the default (zero or negative spacings would never finish).
+function fallback(k) {
+  if (k === "trimJumps") return 3;
+  if (k === "width") return 100;
+  const m = MATERIALS[$("material").value];
+  return PRESET_KEYS.includes(k) && m ? m[k] : DEFAULTS[k];
+}
+function num(k, v = $(k).value) {
+  const e = $(k), n = parseFloat(v);
+  if (!Number.isFinite(n)) return fallback(k);
+  return clamp(n, e.min === "" ? -Infinity : +e.min, e.max === "" ? Infinity : +e.max);
+}
 function options() {
-  const o = { widthMM: clamp(+$("width").value || 100, 20, 400), colors: +$("colors").value };
-  for (const k of NUMERIC) o[k] = +$(k).value;
+  const o = { widthMM: num("width"), colors: +$("colors").value || 0 };
+  for (const k of NUMERIC) o[k] = num(k);
   o.removeBackground = $("removeBg").checked;
   o.removeHoles = $("removeHoles").checked;
   o.underlay = $("underlay").checked;
@@ -73,11 +89,25 @@ function redigitize(delay = 250) {
   debounce = setTimeout(() => {
     state.job++;
     $("busy").hidden = false;
+    stopWorker();
     getWorker().postMessage({ id: state.job, image: state.image, options: options() });
+    running = true;
   }, delay);
 }
 
 function showError(msg) { $("error").hidden = !msg; $("error").textContent = msg; }
+
+// The current result, or none (loading a new image, or an error): stale
+// stats, threads and downloads from an earlier design are never shown.
+function setDesign(d) {
+  state.design = d;
+  remapOverrides();
+  for (const b of document.querySelectorAll("#dlAll, [data-fmt]")) b.disabled = !d;
+  if (d) { updateAll(); return; }
+  $("stats").replaceChildren(); $("threads").replaceChildren(); $("warnings").replaceChildren(); $("warnings").hidden = true;
+  $("simInfo").textContent = "";
+  noteHeight(); sizeCanvas(); draw();
+}
 
 // ---------- loading images ----------
 async function loadBlob(blob, name) {
@@ -111,10 +141,9 @@ async function loadBlob(blob, name) {
     $("name").value = state.name;
     state.threadOverride = {};
     state.zoom = 1; state.panX = 0; state.panY = 0; state.divider = 0.5;
-    state.design = null;
     $("preview").hidden = false; $("side").hidden = false; $("layout").classList.add("loaded");
     $("drop").querySelector("p").textContent = name;
-    sizeCanvas(); draw();
+    setDesign(null);
     redigitize(0);
   } catch (err) {
     showError("That image couldn't be opened. Try a PNG, JPG, WebP or SVG.");
@@ -123,10 +152,13 @@ async function loadBlob(blob, name) {
 
 $("pick").onclick = () => $("file").click();
 $("file").onchange = () => { const f = $("file").files[0]; if (f) loadBlob(f, f.name); $("file").value = ""; };
+// Files dropped anywhere on the page are opened here (the browser would
+// otherwise leave the app to show the file).
 const drop = $("drop");
-drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
-drop.addEventListener("dragleave", () => drop.classList.remove("over"));
-drop.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("over"); const f = e.dataTransfer.files[0]; if (f) loadBlob(f, f.name); });
+const hasFiles = (e) => [...(e.dataTransfer?.types ?? [])].includes("Files");
+window.addEventListener("dragover", (e) => { if (!hasFiles(e)) return; e.preventDefault(); drop.classList.toggle("over", drop.contains(e.target)); });
+window.addEventListener("dragleave", (e) => { if (!e.relatedTarget) drop.classList.remove("over"); });
+window.addEventListener("drop", (e) => { if (!hasFiles(e)) return; e.preventDefault(); drop.classList.remove("over"); const f = e.dataTransfer.files[0]; if (f) loadBlob(f, f.name); });
 window.addEventListener("paste", (e) => { const f = [...(e.clipboardData?.files ?? [])].find((x) => x.type.startsWith("image/")); if (f) loadBlob(f, f.name || "pasted.png"); });
 
 for (const s of SAMPLES) {
@@ -142,12 +174,18 @@ for (const [k, m] of Object.entries(MATERIALS)) $("material").append(new Option(
 HOOPS.forEach(([n], i) => $("hoop").append(new Option(n, i)));
 $("hoop").value = store.get("hoop", 1);
 $("hoop").onchange = () => { store.set("hoop", +$("hoop").value); if (state.design) updateAll(); };
+function materialTip() {
+  const m = MATERIALS[$("material").value];
+  $("materialTip").textContent = m.tip + (m.knockdown ? " Knockdown stitches are added in the fabric color." : "");
+}
 function applyMaterial() {
   const m = MATERIALS[$("material").value];
   for (const k of PRESET_KEYS) $(k).value = m[k];
   $("baste").checked = !!m.baste;
-  $("materialTip").textContent = m.tip + (m.knockdown ? " Knockdown stitches are added in the fabric color." : "") + (m.centerOut ? "" : "");
+  materialTip();
 }
+// Controls that depend on a checkbox.
+function syncChecks() { $("removeHoles").disabled = !$("removeBg").checked; $("patchOpts").hidden = !$("patch").checked; }
 function applyDefaults() {
   for (const k of NUMERIC) $(k).value = k === "trimJumps" ? 3 : DEFAULTS[k];
   $("underlay").checked = true; $("ties").checked = true; $("blend").checked = true;
@@ -158,33 +196,34 @@ function applyDefaults() {
 applyDefaults();
 const saved = store.get("settings", null);
 if (saved) {
-  for (const k of NUMERIC) if (saved[k] != null) $(k).value = saved[k];
-  for (const k of CHECKS) if (saved[k] != null) $(k).checked = saved[k];
-  if (saved.width) $("width").value = $("widthR").value = saved.width;
-  if (saved.colors != null) $("colors").value = saved.colors;
-  if (saved.material && MATERIALS[saved.material]) { $("material").value = saved.material; $("materialTip").textContent = MATERIALS[saved.material].tip; }
-  if (saved.patchColor) $("patchColor").value = saved.patchColor;
+  if (saved.material && MATERIALS[saved.material]) { $("material").value = saved.material; materialTip(); }
+  for (const k of NUMERIC) if (saved[k] != null) $(k).value = num(k, saved[k]);
+  for (const k of CHECKS) if (saved[k] != null) $(k).checked = !!saved[k];
+  if (saved.width) $("width").value = $("widthR").value = num("width", saved.width);
+  if (saved.colors != null && $("colors").querySelector(`option[value="${+saved.colors}"]`)) $("colors").value = +saved.colors;
+  if (/^#[0-9a-f]{6}$/i.test(saved.patchColor ?? "")) $("patchColor").value = saved.patchColor;
 }
-$("patchOpts").hidden = !$("patch").checked;
+syncChecks();
 function saveSettings() {
-  const s = { width: +$("width").value, colors: +$("colors").value, material: $("material").value, patchColor: $("patchColor").value };
-  for (const k of NUMERIC) s[k] = +$(k).value;
+  const s = { width: num("width"), colors: +$("colors").value, material: $("material").value, patchColor: $("patchColor").value };
+  for (const k of NUMERIC) s[k] = num(k);
   for (const k of CHECKS) s[k] = $(k).checked;
   store.set("settings", s);
 }
 $("widthR").oninput = () => { $("width").value = $("widthR").value; noteHeight(); saveSettings(); redigitize(350); };
-$("width").onchange = () => { $("width").value = clamp(+$("width").value || 100, 20, 400); $("widthR").value = $("width").value; noteHeight(); saveSettings(); redigitize(); };
-for (const k of [...NUMERIC, "colors"]) $(k).addEventListener("change", () => { saveSettings(); redigitize(); });
-for (const k of CHECKS) $(k).addEventListener("change", () => { $("removeHoles").disabled = !$("removeBg").checked; $("patchOpts").hidden = !$("patch").checked; saveSettings(); redigitize(); });
+$("width").onchange = () => { $("width").value = num("width"); $("widthR").value = $("width").value; noteHeight(); saveSettings(); redigitize(); };
+for (const k of NUMERIC) $(k).addEventListener("change", () => { $(k).value = num(k); saveSettings(); redigitize(); });
+$("colors").addEventListener("change", () => { saveSettings(); redigitize(); });
+for (const k of CHECKS) $(k).addEventListener("change", () => { syncChecks(); saveSettings(); redigitize(); });
 $("material").addEventListener("change", () => { applyMaterial(); saveSettings(); redigitize(); });
 $("patchColor").addEventListener("change", () => { saveSettings(); redigitize(); });
-$("reset").onclick = () => { applyDefaults(); saveSettings(); redigitize(); };
+$("reset").onclick = () => { applyDefaults(); syncChecks(); saveSettings(); redigitize(); };
 $("name").oninput = () => { state.name = $("name").value.replace(/[^A-Za-z0-9 _-]/g, "").slice(0, 16) || "design"; };
 
 function noteHeight() {
   const s = state.design?.source;
   if (!s) { $("heightNote").textContent = ""; return; }
-  const w = +$("width").value;
+  const w = num("width");
   $("heightNote").textContent = `Height about ${Math.round((w * s.heightMM) / s.widthMM)} mm. Designs from 20 mm cap logos up to 400 mm jacket backs.`;
 }
 
@@ -204,7 +243,23 @@ $("fabrics").append(custom);
 // ---------- design with the user's thread colors ----------
 function threadColors() {
   const d = state.design;
-  return d.colors.map((c) => state.threadOverride[c.thread] ?? c.hex);
+  return d.colors.map((c) => state.threadOverride[c.thread]?.to ?? c.hex);
+}
+// Overrides are keyed by thread; a new result can number its colors
+// differently, so each override moves to the thread nearest the color it
+// replaced (special threads such as the patch border keep their key).
+function remapOverrides() {
+  const d = state.design, old = state.threadOverride;
+  if (!d || !Object.keys(old).length) return;
+  const next = {}, dist = (a, b) => { const x = hexToRgb(a), y = hexToRgb(b); return Math.hypot(x[0] - y[0], x[1] - y[1], x[2] - y[2]); };
+  const numeric = (t) => /^\d+$/.test(String(t));
+  for (const [k, ov] of Object.entries(old)) {
+    if (!numeric(k)) { if (d.colors.some((c) => c.thread === k)) next[k] = ov; continue; }
+    let best = null, bd = 48;
+    for (const c of d.colors) if (numeric(c.thread) && !next[c.thread] && dist(c.hex, ov.from) < bd) { best = c; bd = dist(c.hex, ov.from); }
+    if (best) next[best.thread] = { from: best.hex, to: ov.to };
+  }
+  state.threadOverride = next;
 }
 function designForExport() {
   const d = state.design;
@@ -245,6 +300,7 @@ function updateAll() {
   draw();
 }
 
+const KIND = { placement: "Guide line: machine stops, place the twill", tackdown: "Tack-down and satin border", knockdown: "Knockdown (fabric color)", cutline: "Cutting line", baste: "Basting box: remove after sewing" };
 function renderThreads() {
   const d = state.design, cols = threadColors();
   $("threads").replaceChildren(...d.colors.map((c, i) => {
@@ -253,13 +309,20 @@ function renderThreads() {
     const n = document.createElement("span"); n.className = "n"; n.textContent = i + 1;
     const inp = document.createElement("input"); inp.type = "color"; inp.value = cols[i]; inp.dataset.thread = c.thread; inp.setAttribute("aria-label", `Stop ${i + 1} thread color`);
     const t = document.createElement("div"); t.className = "t";
-    const b = nearestThread(hexToRgb(cols[i]), PEC_THREADS), j = nearestThread(hexToRgb(cols[i]), JEF_THREADS);
     t.innerHTML = `<span class="mono"></span><small></small>`;
-    t.children[0].textContent = cols[i].toUpperCase();
-    const KIND = { placement: "Guide line: machine stops, place the twill", tackdown: "Tack-down and satin border", knockdown: "Knockdown (fabric color)", cutline: "Cutting line", baste: "Basting box: remove after sewing" };
-    t.children[1].textContent = (KIND[c.kind] ? KIND[c.kind] + " · " : "") + `Brother ${b.name} · Janome ${j.name}`;
+    const label = (hx) => {
+      const b = nearestThread(hexToRgb(hx), PEC_THREADS), j = nearestThread(hexToRgb(hx), JEF_THREADS);
+      t.children[0].textContent = hx.toUpperCase();
+      t.children[1].textContent = (KIND[c.kind] ? KIND[c.kind] + " · " : "") + `Brother ${b.name} · Janome ${j.name}`;
+    };
+    label(cols[i]);
+    inp.relabel = label;
     const s = document.createElement("span"); s.className = "muted mono"; s.style.fontSize = "12.5px"; s.textContent = c.stitches.toLocaleString();
-    inp.oninput = () => { state.threadOverride[c.thread] = inp.value; for (const other of $("threads").querySelectorAll(`input[data-thread="${c.thread}"]`)) other.value = inp.value; t.children[0].textContent = inp.value.toUpperCase(); const nb = nearestThread(hexToRgb(inp.value), PEC_THREADS), nj = nearestThread(hexToRgb(inp.value), JEF_THREADS); t.children[1].textContent = `Brother ${nb.name} · Janome ${nj.name}`; draw(); };
+    inp.oninput = () => {
+      state.threadOverride[c.thread] = { from: c.hex, to: inp.value };
+      for (const other of $("threads").querySelectorAll("input[data-thread]")) if (other.dataset.thread === String(c.thread)) { other.value = inp.value; other.relabel(inp.value); }
+      draw();
+    };
     row.append(n, inp, t, s);
     return row;
   }));
@@ -268,10 +331,10 @@ function renderThreads() {
 function files() {
   const d = designForExport(), label = state.name || "design", base = label.replace(/\s+/g, "_");
   return {
-    dst: { name: base + ".dst", data: writeDST(d, { label, trimJumps: +$("trimJumps").value || 3 }) },
+    dst: { name: base + ".dst", data: writeDST(d, { label, trimJumps: num("trimJumps") }) },
     pes: { name: base + ".pes", data: writePES(d, { label }) },
     jef: { name: base + ".jef", data: writeJEF(d) },
-    exp: { name: base + ".exp", data: writeEXP(d, { trimJumps: +$("trimJumps").value || 3 }) },
+    exp: { name: base + ".exp", data: writeEXP(d, { trimJumps: num("trimJumps") }) },
     txt: { name: base + "_threads.txt", data: colorSheet(d, label, MATERIALS[$("material").value]) },
     json: { name: base + "_project.json", data: new TextEncoder().encode(JSON.stringify({ app: "Threadmark", name: label, created: new Date().toISOString(), settings: options(), threads: d.colors.map((c) => ({ hex: c.hex, kind: c.kind, stitches: c.stitches })), stats: d.stats }, null, 2)) },
   };
@@ -293,7 +356,10 @@ function sizeCanvas() {
   const dpr = Math.min(3, window.devicePixelRatio || 1);
   const src = state.design?.source ?? (state.source ? { widthMM: state.source.width, heightMM: state.source.height } : { widthMM: 1, heightMM: 1 });
   const aspect = clamp(src.heightMM / src.widthMM, 0.5, 1.4);
-  cv.width = Math.round(w * dpr); cv.height = Math.round(w * aspect * dpr);
+  // At most 70% of the window tall (phones in landscape), so the page can
+  // still be scrolled past the preview, which takes every touch.
+  const h = Math.min(w * aspect, Math.max(240, window.innerHeight * 0.7));
+  cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
 }
 window.addEventListener("resize", () => { sizeCanvas(); draw(); });
 
@@ -315,6 +381,38 @@ function drawFabric() {
 }
 const luminance = (h) => { const [r, gg, b] = hexToRgb(h); return (0.299 * r + 0.587 * gg + 0.114 * b) / 255; };
 
+// The stitches are drawn into a layer once per view; moving the divider
+// only composites it (drawing every stitch on each pointer move takes tens
+// of milliseconds at phone pixel ratios).
+const layer = document.createElement("canvas"), lg = layer.getContext("2d");
+let layerDesign = null, layerKey = "", layerShown = 0;
+function stitchLayer(d, cols, scale, ox, oy, limit, showJumps) {
+  const key = [cols.join(), cv.width, cv.height, scale, ox, oy, limit, showJumps].join("|");
+  if (d === layerDesign && key === layerKey) return layerShown;
+  layer.width = cv.width; layer.height = cv.height;
+  const tw = Math.max(1, 0.42 * scale);
+  lg.lineCap = "round"; lg.lineJoin = "round";
+  let prev = null, shown = 0;
+  for (let i = 0; i < limit; i++) {
+    const [cmd, x, y, ci] = d.ops[i];
+    const X = ox + x * scale, Y = oy + y * scale;
+    if (cmd === CMD.STITCH && prev) {
+      lg.strokeStyle = "rgba(0,0,0,0.28)"; lg.lineWidth = tw * 1.15;
+      lg.beginPath(); lg.moveTo(prev[0], prev[1] + tw * 0.15); lg.lineTo(X, Y + tw * 0.15); lg.stroke();
+      lg.strokeStyle = cols[ci]; lg.lineWidth = tw;
+      lg.beginPath(); lg.moveTo(prev[0], prev[1]); lg.lineTo(X, Y); lg.stroke();
+      lg.strokeStyle = "rgba(255,255,255,0.22)"; lg.lineWidth = tw * 0.32;
+      lg.beginPath(); lg.moveTo(prev[0] - tw * 0.12, prev[1] - tw * 0.12); lg.lineTo(X - tw * 0.12, Y - tw * 0.12); lg.stroke();
+      shown++;
+    } else if (cmd === CMD.JUMP && prev && showJumps) {
+      lg.save(); lg.setLineDash([4, 4]); lg.strokeStyle = "#e0245e"; lg.lineWidth = 1.2; lg.beginPath(); lg.moveTo(prev[0], prev[1]); lg.lineTo(X, Y); lg.stroke(); lg.restore();
+    }
+    if (cmd === CMD.STITCH || cmd === CMD.JUMP) prev = [X, Y];
+  }
+  layerDesign = d; layerKey = key; layerShown = shown;
+  return shown;
+}
+
 function draw() {
   if (!state.source) return;
   if (!state.design) {
@@ -325,33 +423,14 @@ function draw() {
     return;
   }
   const d = state.design, { scale, ox, oy } = viewTransform();
-  const cols = threadColors();
   const divX = state.divider * cv.width;
+  const limit = Math.round((+$("sim").value / 1000) * d.ops.length);
   drawFabric();
   // Right side: stitches.
+  const shown = stitchLayer(d, threadColors(), scale, ox, oy, limit, $("showJumps").checked);
   g.save();
   g.beginPath(); g.rect(divX, 0, cv.width - divX, cv.height); g.clip();
-  const limit = Math.round((+$("sim").value / 1000) * d.ops.length);
-  const tw = Math.max(1, 0.42 * scale);
-  g.lineCap = "round"; g.lineJoin = "round";
-  let prev = null, shown = 0;
-  const showJumps = $("showJumps").checked;
-  for (let i = 0; i < limit; i++) {
-    const [cmd, x, y, ci] = d.ops[i];
-    const X = ox + x * scale, Y = oy + y * scale;
-    if (cmd === CMD.STITCH && prev) {
-      g.strokeStyle = "rgba(0,0,0,0.28)"; g.lineWidth = tw * 1.15;
-      g.beginPath(); g.moveTo(prev[0], prev[1] + tw * 0.15); g.lineTo(X, Y + tw * 0.15); g.stroke();
-      g.strokeStyle = cols[ci]; g.lineWidth = tw;
-      g.beginPath(); g.moveTo(prev[0], prev[1]); g.lineTo(X, Y); g.stroke();
-      g.strokeStyle = "rgba(255,255,255,0.22)"; g.lineWidth = tw * 0.32;
-      g.beginPath(); g.moveTo(prev[0] - tw * 0.12, prev[1] - tw * 0.12); g.lineTo(X - tw * 0.12, Y - tw * 0.12); g.stroke();
-      shown++;
-    } else if (cmd === CMD.JUMP && prev && showJumps) {
-      g.save(); g.setLineDash([4, 4]); g.strokeStyle = "#e0245e"; g.lineWidth = 1.2; g.beginPath(); g.moveTo(prev[0], prev[1]); g.lineTo(X, Y); g.stroke(); g.restore();
-    }
-    if (cmd === CMD.STITCH || cmd === CMD.JUMP) prev = [X, Y];
-  }
+  g.drawImage(layer, 0, 0);
   g.restore();
   // Left side: the original, at the same scale and place.
   g.save();
@@ -374,7 +453,20 @@ $("sim").oninput = draw;
 $("showJumps").onchange = draw;
 $("zin").onclick = () => { state.zoom = Math.min(12, state.zoom * 1.5); draw(); };
 $("zout").onclick = () => { state.zoom = Math.max(1, state.zoom / 1.5); if (state.zoom === 1) { state.panX = 0; state.panY = 0; } draw(); };
-cv.addEventListener("wheel", (e) => { if (!state.design) return; e.preventDefault(); state.zoom = clamp(state.zoom * (e.deltaY < 0 ? 1.15 : 1 / 1.15), 1, 12); if (state.zoom === 1) { state.panX = 0; state.panY = 0; } draw(); }, { passive: false });
+cv.addEventListener("wheel", (e) => { if (!state.design || (state.zoom === 1 && e.deltaY > 0)) return; e.preventDefault(); state.zoom = clamp(state.zoom * (e.deltaY < 0 ? 1.15 : 1 / 1.15), 1, 12); if (state.zoom === 1) { state.panX = 0; state.panY = 0; } draw(); }, { passive: false });
+
+cv.addEventListener("keydown", (e) => {
+  if (!state.design) return;
+  const step = e.shiftKey ? 0.1 : 0.02;
+  if (e.key === "ArrowLeft") state.divider = clamp(state.divider - step, 0, 1);
+  else if (e.key === "ArrowRight") state.divider = clamp(state.divider + step, 0, 1);
+  else if (e.key === "Home") state.divider = 0;
+  else if (e.key === "End") state.divider = 1;
+  else if (e.key === "+" || e.key === "=") { $("zin").click(); e.preventDefault(); return; }
+  else if (e.key === "-") { $("zout").click(); e.preventDefault(); return; }
+  else return;
+  e.preventDefault(); draw();
+});
 
 let drag = null;
 cv.addEventListener("pointerdown", (e) => {

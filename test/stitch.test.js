@@ -328,7 +328,7 @@ test("app: builds, digitizes a sample in a worker, downloads all formats", { ski
   for (const f of ["index.html", "app.js", "engine.js", "formats.js", "worker.js", "samples.js", "sw.js", "manifest.webmanifest", "icons/icon-180.png"]) assert.ok(existsSync(join(site, "stitch", f)), f);
   assert.doesNotMatch(readFileSync(join(site, "stitch", "sw.js"), "utf8"), /__VERSION__|__PRECACHE__/);
   const { serve } = await import("../scripts/serve.mjs");
-  server = await serve(site, 8231);
+  server = await serve(site, 0); // any free port: test files run in parallel
   const browser = await playwright.chromium.launch();
   try {
     for (const colorScheme of ["light", "dark"]) {
@@ -337,7 +337,7 @@ test("app: builds, digitizes a sample in a worker, downloads all formats", { ski
       const errors = [];
       page.on("pageerror", (e) => errors.push(e.message));
       page.on("console", (m) => { if (m.type() === "error") errors.push(m.text()); });
-      await page.goto("http://127.0.0.1:8231/stitch/");
+      await page.goto(`http://127.0.0.1:${server.address().port}/stitch/`);
       await page.getByRole("button", { name: "Team lettering" }).click();
       await page.waitForFunction(() => window.__threadmark?.state.design, null, { timeout: 60000 });
       assert.ok(page.workers().some((w) => w.url().endsWith("/worker.js")), "digitizing runs in a worker");
