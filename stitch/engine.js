@@ -26,6 +26,7 @@
 export const DEFAULTS = Object.freeze({
   widthMM: 100,
   colors: 0,               // 0 = automatic
+  needles: 0,              // needles on the machine (0 = no limit): the file uses at most this many threads
   maxAutoColors: 10,
   removeBackground: true,
   removeHoles: true,       // background color enclosed by the design (letter counters) is left out too
@@ -301,6 +302,14 @@ function buildPalette(img, mask, opts) {
       if (drop < 0) break;
       pal.splice(drop, 1);
     }
+  }
+  // Needle limit: merge the closest pair of threads (weighted by area) until
+  // the design fits the machine's needles.
+  const cap = opts.threadCap > 0 ? opts.threadCap : Infinity;
+  while (pal.length > cap) {
+    let bi = 0, bj = 1, bd = Infinity;
+    for (let i = 0; i < pal.length; i++) for (let j = i + 1; j < pal.length; j++) { const d = dE(pal[i].lab, pal[j].lab); if (d < bd) { bd = d; bi = i; bj = j; } }
+    pal[bi] = merge(pal[bi], pal[bj]); pal.splice(bj, 1);
   }
   return pal.map((p) => p.lab);
 }
@@ -1528,7 +1537,7 @@ export function digitize(image, options = {}) {
   // the digitizer or drop stitches).
   const RANGES = { widthMM: [10, 400], fillSpacing: [0.15, 2], fillStitch: [1.5, 7], satinSpacing: [0.2, 2], satinMaxWidth: [0, 12], satinMaxStitch: [3, 10],
     satinMinWidth: [0.5, 3], runMaxWidth: [0, 3], runStitch: [0.8, 5], underlaySpacing: [0.8, 6], underlayStitch: [1.5, 7], pullComp: [0, 1], underlap: [0, 3],
-    layerUnder: [0, 400], tieLength: [0.3, 1.5], nestMax: [0, 10], nestStitch: [0.8, 3], branchMax: [0, 100], minArea: [0.1, 50], patchMargin: [0.5, 15], patchBorder: [1.5, 10], colors: [0, 15] };
+    layerUnder: [0, 400], needles: [0, 20], tieLength: [0.3, 1.5], nestMax: [0, 10], nestStitch: [0.8, 3], branchMax: [0, 100], minArea: [0.1, 50], patchMargin: [0.5, 15], patchBorder: [1.5, 10], colors: [0, 15] };
   for (const [k, [lo, hi]] of Object.entries(RANGES)) {
     let v = Number(o[k]);
     if (!Number.isFinite(v)) v = preset[k] ?? DEFAULTS[k];
@@ -1576,6 +1585,12 @@ export function digitize(image, options = {}) {
 
   // 3-4. Colors and clean-up.
   o.bgLab = bgLab;
+  // Needles on the machine: every thread the file uses must have a needle,
+  // including the basting, knockdown, patch border and cutting-line threads.
+  if (o.needles > 0) {
+    const extras = (o.baste ? 1 : 0) + (o.knockdown ? 1 : 0) + (o.patch ? 1 : 0) + (o.patch && o.cutLine ? 1 : 0);
+    o.threadCap = Math.max(1, o.needles - extras);
+  }
   const paletteLab = buildPalette(img, mask, o);
   if (!paletteLab.length) throw new Error("Nothing to stitch after removing the background.");
   let labels = labelPixels(img, mask, paletteLab);

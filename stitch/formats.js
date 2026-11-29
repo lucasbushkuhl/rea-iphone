@@ -299,6 +299,12 @@ export function colorSheet(design, name, material) {
     const b = nearestThread(c.rgb, PEC_THREADS), j = nearestThread(c.rgb, JEF_THREADS);
     lines.push(`${i + 1}. ${c.hex.toUpperCase()}  ${c.stitches} stitches  ~${(c.threadMM / 1000).toFixed(1)} m  (Brother: ${b.name}; Janome: ${j.name})`);
   });
+  // Needle assignment (multi-needle machines): one needle per thread, in
+  // the order the threads first appear.
+  const needleOf = new Map();
+  design.colors.forEach((c) => { const k = c.thread ?? c.hex; if (!needleOf.has(k)) needleOf.set(k, { n: needleOf.size + 1, c }); });
+  lines.push("", `Needles (${needleOf.size} threads):`);
+  for (const { n, c } of needleOf.values()) lines.push(`Needle ${n}: ${c.hex.toUpperCase()} (Brother: ${nearestThread(c.rgb, PEC_THREADS).name})${c.kind && c.kind !== "design" ? ` - ${c.kind}` : ""}`);
   lines.push("", "Before you sew:");
   if (material) lines.push(`- ${material.label}: ${material.tip}`);
   lines.push(

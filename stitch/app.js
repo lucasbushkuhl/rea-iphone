@@ -76,6 +76,7 @@ function options() {
   o.patchColor = hexToRgb($("patchColor").value);
   o.knockdownColor = hexToRgb(state.fabric);
   o.baste = $("baste").checked;
+  o.needles = +$("needles").value || 0;
   o.applique = $("applique").checked;
   o.stipple = $("stipple").checked;
   // Basting thread that stands out from the fabric, so it is easy to remove.
@@ -203,11 +204,12 @@ if (saved) {
   for (const k of CHECKS) if (saved[k] != null) $(k).checked = !!saved[k];
   if (saved.width) $("width").value = $("widthR").value = num("width", saved.width);
   if (saved.colors != null && $("colors").querySelector(`option[value="${+saved.colors}"]`)) $("colors").value = +saved.colors;
+  if (saved.needles != null && $("needles").querySelector(`option[value="${+saved.needles}"]`)) $("needles").value = +saved.needles;
   if (/^#[0-9a-f]{6}$/i.test(saved.patchColor ?? "")) $("patchColor").value = saved.patchColor;
 }
 syncChecks();
 function saveSettings() {
-  const s = { width: num("width"), colors: +$("colors").value, material: $("material").value, patchColor: $("patchColor").value };
+  const s = { width: num("width"), colors: +$("colors").value, needles: +$("needles").value, material: $("material").value, patchColor: $("patchColor").value };
   for (const k of NUMERIC) s[k] = num(k);
   for (const k of CHECKS) s[k] = $(k).checked;
   store.set("settings", s);
@@ -216,6 +218,7 @@ $("widthR").oninput = () => { $("width").value = $("widthR").value; noteHeight()
 $("width").onchange = () => { $("width").value = num("width"); $("widthR").value = $("width").value; noteHeight(); saveSettings(); redigitize(); };
 for (const k of NUMERIC) $(k).addEventListener("change", () => { $(k).value = num(k); saveSettings(); redigitize(); });
 $("colors").addEventListener("change", () => { saveSettings(); redigitize(); });
+$("needles").addEventListener("change", () => { saveSettings(); redigitize(); });
 for (const k of CHECKS) $(k).addEventListener("change", () => { syncChecks(); saveSettings(); redigitize(); });
 $("material").addEventListener("change", () => { applyMaterial(); saveSettings(); redigitize(); });
 $("patchColor").addEventListener("change", () => { saveSettings(); redigitize(); });
@@ -278,7 +281,7 @@ function updateAll() {
   const stats = [
     ["Size", `${Math.round(d.widthMM)} × ${Math.round(d.heightMM)} mm`],
     ["Stitches", st.stitches.toLocaleString()],
-    ["Threads", st.colors],
+    ["Threads", +$("needles").value > 0 ? `${st.colors} of ${$("needles").value} needles` : st.colors],
     ["Stops", st.stops],
     ["Trims", st.trims],
     ["Sewing time", h ? `${h} h ${m} min` : `~${Math.max(1, m)} min`],
