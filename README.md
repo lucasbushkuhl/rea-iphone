@@ -102,33 +102,64 @@ in the browser (in a Web Worker), so the image never leaves your device.
 
 **What it does, step by step**
 
-1. **Finds the design.** It leaves out transparent pixels and a plain
-   background color: the color that owns most of the border. By default it
-   also leaves out that color inside letters and shapes. The design is
-   cropped and centered.
-2. **Picks thread colors.** K-means in CIE Lab, either automatic or a fixed
-   count. Similar shades are merged. In-between colors from anti-aliasing or
-   JPEG ringing are folded into the colors they sit between.
-3. **Cleans up.** A majority filter removes jagged edges. Specks below the
-   smallest stitchable area (0.8 mm²) are absorbed by their neighbors.
-4. **Chooses a stitch type per shape.** A distance transform measures stroke
-   width:
-   - **Satin** for shapes up to 7 mm wide. Each shape is split into sections
-     whose stitches run across the local stroke direction, taken from a
-     structure tensor, so rings, arcs and letters turn.
-   - **Tatami fill** for wider shapes: 0.4 mm rows of 3.5 mm stitches, with
-     each row offset from the last. The fill angle is the one that needs the
-     fewest sections.
-5. **Underlay and compensation.** A crossing lattice goes under fills and a
-   zigzag under satins over 1.6 mm. Pull compensation (0.2 mm) stretches each
-   row past the edge so neighboring shapes meet.
-6. **Sewing order.** Colors are sewn largest first, then the nearest shape
-   next. Moves under 3 mm are sewn as nested 1.5 mm stitches. Longer moves
-   get **tie-off → trim → jump → tie-in**, so every trim is safe to cut.
+The settings were taken from three professional Wilcom production files
+(two twill patches and a denim jacket back, decoded stitch by stitch), the
+Embrilliance manual, and digitizing references.
 
-Satin density is measured between needle points on the same side; fill
-density is measured between rows. Both default to 0.4 mm, and every value is
-adjustable.
+1. **Finds the design.** It leaves out transparent pixels and a plain
+   background, including inside letters if you choose. The design is cropped
+   and centered.
+2. **Picks thread colors.** K-means in CIE Lab, automatic or a fixed count.
+   Similar shades, anti-aliasing and JPEG halos are folded into real colors.
+   Hairline seams are removed.
+3. **Chooses a stitch type per shape.** A distance transform measures stroke
+   width:
+   - **running stitch** (1.2 mm, or bean stitch on pile) along the centerline
+     of line art under 0.9 mm;
+   - **turning satin** up to 7 mm wide, with sections that follow the stroke
+     direction, a 1 mm minimum width and split strokes when long;
+   - **tatami fill** for the rest: 4.0 mm stitches in rows 0.22 mm apart
+     (as measured on the professional files), each row shifted 3/8 of a
+     stitch, at the angle that needs the fewest sections.
+4. **Layers like a digitizer.** Shapes touching each other are ordered
+   bottom to top: fills, then satins, then line art; larger shapes below
+   smaller ones; an enclosed shape always above the shape around it. The
+   effects:
+   - lower layers run 1 mm under the shapes on top (to the middle of an
+     outline), so nothing gaps;
+   - small details sit on an uncut background, so no hole is cut for them;
+   - a thread is revisited only when the layering needs it.
+5. **Blends shading.** Where a color sits between two threads, both are
+   sewn at the same angle and every row goes to exactly one of them in
+   proportion to the shade (accordion/gradient fill). This gives an
+   interlocking gradient with no gaps.
+6. **Underlay and compensation.** A crossing tatami lattice (4.5 mm
+   stitches, 1.8 mm apart) goes under fills, and a zigzag under satins of
+   1.6 mm or wider. Pull compensation is set per material.
+7. **Paths like a pro.** Each fill exits at the end opposite its entry. Moves
+   travel as hidden runs along a shortest route through stitching still to
+   come ("branching"). Moves under the nesting length are sewn as small
+   stitches. Only the rest get **tie-off → trim → jump → tie-in**. On the
+   samples, trims dropped about 5×.
+
+**Materials:**
+
+| Material | Settings |
+| --- | --- |
+| Twill / denim / canvas | Default; the professional settings |
+| Woven shirt | |
+| Cap | Sewn from the center outward |
+| Piqué polo | |
+| Knit T-shirt | Looser density and more compensation |
+| Fleece | Knockdown lattice in the fabric color, bean outlines |
+| Towel / terry / velvet | Knockdown lattice in the fabric color, bean outlines |
+| Leather / vinyl | Fewer needle holes |
+
+Each material also shows stabilizer and needle advice.
+
+**Patches** are built like the professional twill patches: a guide line (the
+machine stops so you can lay the twill), a 2.5 mm zigzag tack-down, a
+3.8 mm satin border, then the artwork, and an optional cutting line.
 
 | Format | Machines | Notes |
 | --- | --- | --- |

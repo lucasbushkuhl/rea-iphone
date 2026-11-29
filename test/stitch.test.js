@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
-import { digitize, finish, CMD } from "../stitch/engine.js";
+import { digitize, finish, CMD, FABRICS, DEFAULTS } from "../stitch/engine.js";
 import { writeDST, writePES, writeJEF, writeEXP, zip, crc32, nearestThread, PEC_THREADS } from "../stitch/formats.js";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -80,6 +80,80 @@ test("digitize: fixed color count and no background removal", () => {
   const all = digitize(testImage(), { widthMM: 60, removeBackground: false });
   assert.ok(all.colors.some((c) => c.hex === "#ffffff"), "background stitched when asked");
   assert.throws(() => digitize({ width: 10, height: 10, data: new Uint8ClampedArray(400) }, {}), /Nothing to stitch/);
+});
+
+// A navy disc with a small white star-like dot (enclosed detail), a thin
+// black line (line art), and an orange disc that touches the navy one.
+function layeredImage() {
+  const W = 500, H = 500, data = new Uint8ClampedArray(W * H * 4);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    let c = [255, 255, 255];
+    if (Math.hypot(x - 250, y - 250) < 200) c = [31, 58, 95];
+    if (Math.hypot(x - 330, y - 200) < 60) c = [232, 163, 61];
+    if (Math.hypot(x - 170, y - 170) < 12) c = [250, 215, 60];
+    if (Math.abs(y - 360) < 2 && x > 120 && x < 380) c = [10, 10, 10];
+    const o = (y * W + x) * 4; data[o] = c[0]; data[o + 1] = c[1]; data[o + 2] = c[2]; data[o + 3] = 255;
+  }
+  return { width: W, height: H, data };
+}
+
+test("pro layering: background first, no hole under small details, underlap under neighbors", () => {
+  const d = digitize(layeredImage(), { widthMM: 100 });
+  assert.equal(d.colors[0].hex, "#1f3a5f", "background (largest, lowest layer) sews first");
+  // Source pixel -> design millimeters.
+  const { crop, widthMM, offsetX, offsetY } = d.source;
+  const k = widthMM / crop.w;
+  const toMM = (px, py) => [(px - crop.x) * k + offsetX, (py - crop.y) * k + offsetY];
+  const navy = d.ops.filter((o) => o[0] === CMD.STITCH && o[3] === 0);
+  const near = ([x, y], r) => navy.some((o) => Math.hypot(o[1] - x, o[2] - y) < r);
+  assert.ok(near(toMM(170, 170), 1), "background continues under the small dot (no hole)");
+  const [ox, oy] = toMM(330, 200);
+  const buried = navy.filter((o) => Math.hypot(o[1] - ox, o[2] - oy) < 10).length;
+  assert.ok(buried < 40, `a large shape on top gets a hole, not a buried fill (${buried} navy points, travel only)`);
+  assert.ok(near(toMM(330 - 59, 200), 0.8), "background reaches under the orange disc's edge (underlap)");
+});
+
+test("pro pathing: hidden travel instead of trims, line art as running stitch", () => {
+  const d = digitize(layeredImage(), { widthMM: 100 });
+  assert.ok(d.stats.trims <= 8, `trims ${d.stats.trims}`);
+  assert.ok(d.stats.branches >= 1, "some moves travel hidden under later stitching");
+  const black = d.colors.findIndex((c) => c.hex === "#0a0a0a");
+  assert.ok(black >= 0, d.colors.map((c) => c.hex).join(" "));
+  let prev = null; const lens = [];
+  for (const [cmd, x, y, ci] of d.ops) { if (cmd === CMD.STITCH && prev && ci === black) lens.push(Math.hypot(x - prev[0], y - prev[1])); if (cmd === CMD.STITCH || cmd === CMD.JUMP) prev = [x, y]; }
+  const runLike = lens.filter((l) => l > 0.8 && l < 1.5).length;
+  assert.ok(runLike / lens.length > 0.6, "the 0.4 mm line is a ~1.2 mm running stitch, not a satin");
+});
+
+test("gradients: two threads interlock in the blend zone", () => {
+  const W = 400, H = 200, data = new Uint8ClampedArray(W * H * 4);
+  const A = [240, 200, 50], B = [200, 40, 40];
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const t = Math.min(1, Math.max(0, (x - 120) / 160));
+    const o = (y * W + x) * 4; for (let k = 0; k < 3; k++) data[o + k] = Math.round(A[k] + (B[k] - A[k]) * t); data[o + 3] = 255;
+  }
+  const d = digitize({ width: W, height: H, data }, { widthMM: 80, colors: 2, removeBackground: false });
+  assert.equal(d.colors.length, 2);
+  // Both threads have needle points in the middle of the gradient.
+  const mid = d.ops.filter((o) => o[0] === CMD.STITCH && Math.abs(o[1]) < 5);
+  const by = new Set(mid.map((o) => o[3]));
+  assert.equal(by.size, 2, "both threads are sewn across the blend zone");
+});
+
+test("patches and pile fabrics: guide line, tack-down and border first, cutting line last", () => {
+  const d = digitize(layeredImage(), { widthMM: 100, patch: true, cutLine: true, fabric: "towel", knockdownColor: [200, 200, 200] });
+  const kinds = d.colors.map((c) => c.kind);
+  assert.equal(kinds[0], "knockdown");
+  assert.equal(kinds[1], "placement");
+  assert.equal(kinds[2], "tackdown");
+  assert.equal(kinds.at(-1), "cutline");
+  assert.ok(Math.abs(d.widthMM - 100) < 2, `patch width ${d.widthMM}`);
+  assert.ok(FABRICS.towel.knockdown && FABRICS.cap.centerOut && FABRICS.knit.pullComp > FABRICS.twill.pullComp);
+  assert.equal(DEFAULTS.fillSpacing, 0.22);
+  // PES lists one color per stop, revisits included.
+  const pes = writePES(d, { label: "P" });
+  const pec = pes[8] | (pes[9] << 8) | (pes[10] << 16);
+  assert.equal(pes[pec + 48] + 1, d.colors.length);
 });
 
 // Positions the encoder should produce: absolute 0.1 mm, needle moves only.

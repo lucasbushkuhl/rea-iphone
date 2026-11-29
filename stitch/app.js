@@ -1,6 +1,6 @@
 // Threadmark UI: load an image, digitize it in a worker, preview stitches,
 // download machine files.
-import { DEFAULTS, CMD, hex } from "./engine.js";
+import { DEFAULTS, CMD, FABRICS as MATERIALS, hex } from "./engine.js";
 import { writeDST, writePES, writeJEF, writeEXP, zip, colorSheet, nearestThread, PEC_THREADS, JEF_THREADS } from "./formats.js";
 import { SAMPLES } from "./samples.js";
 
@@ -10,17 +10,18 @@ const store = {
   set(k, v) { try { localStorage.setItem("threadmark:" + k, JSON.stringify(v)); } catch { /* private mode */ } },
 };
 
-const NUMERIC = ["fillSpacing", "fillStitch", "satinSpacing", "satinMaxWidth", "pullComp", "nestMax", "trimJumps", "minArea"];
-const CHECKS = ["removeBg", "removeHoles", "underlay", "ties"];
-const FABRICS = [["White", "#f7f7f4"], ["Heather gray", "#b9bcc2"], ["Black", "#1b1c1f"], ["Navy", "#1f2a44"], ["Red", "#a8212c"], ["Khaki", "#c8b48a"], ["Forest", "#2f4a36"]];
+const NUMERIC = ["fillSpacing", "fillStitch", "satinSpacing", "satinMaxWidth", "pullComp", "underlap", "nestMax", "trimJumps", "minArea"];
+const PRESET_KEYS = ["fillSpacing", "fillStitch", "satinSpacing", "pullComp", "nestMax"];
+const CHECKS = ["removeBg", "removeHoles", "underlay", "ties", "blend", "patch", "cutLine"];
+const FABRIC_COLORS = [["White", "#f7f7f4"], ["Heather gray", "#b9bcc2"], ["Black", "#1b1c1f"], ["Navy", "#1f2a44"], ["Red", "#a8212c"], ["Khaki", "#c8b48a"], ["Forest", "#2f4a36"]];
 
 const state = {
   image: null,        // { width, height, data } sent to the worker
   source: null,       // canvas holding the original, for the comparison view
   name: "design",
   design: null,       // last result from the worker
-  threadOverride: {}, // color index -> hex chosen by the user
-  fabric: store.get("fabric", FABRICS[1][1]),
+  threadOverride: {}, // thread key -> hex chosen by the user (applies to every stop of that thread)
+  fabric: store.get("fabric", FABRIC_COLORS[1][1]),
   zoom: 1, panX: 0, panY: 0, divider: 0.5,
   job: 0,
 };
@@ -50,6 +51,12 @@ function options() {
   o.removeHoles = $("removeHoles").checked;
   o.underlay = $("underlay").checked;
   o.ties = $("ties").checked;
+  o.blend = $("blend").checked;
+  o.fabric = $("material").value;
+  o.patch = $("patch").checked;
+  o.cutLine = $("cutLine").checked;
+  o.patchColor = hexToRgb($("patchColor").value);
+  o.knockdownColor = hexToRgb(state.fabric);
   return o;
 }
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -126,9 +133,18 @@ for (const s of SAMPLES) {
 
 // ---------- settings ----------
 for (let n = 1; n <= 15; n++) $("colors").append(new Option(`${n} color${n > 1 ? "s" : ""}`, n));
+for (const [k, m] of Object.entries(MATERIALS)) $("material").append(new Option(m.label, k));
+function applyMaterial() {
+  const m = MATERIALS[$("material").value];
+  for (const k of PRESET_KEYS) $(k).value = m[k];
+  $("materialTip").textContent = m.tip + (m.knockdown ? " Knockdown stitches are added in the fabric color." : "") + (m.centerOut ? "" : "");
+}
 function applyDefaults() {
   for (const k of NUMERIC) $(k).value = k === "trimJumps" ? 3 : DEFAULTS[k];
-  $("underlay").checked = true; $("ties").checked = true;
+  $("underlay").checked = true; $("ties").checked = true; $("blend").checked = true;
+  $("patch").checked = false; $("cutLine").checked = false;
+  $("material").value = DEFAULTS.fabric;
+  applyMaterial();
 }
 applyDefaults();
 const saved = store.get("settings", null);
@@ -137,9 +153,12 @@ if (saved) {
   for (const k of CHECKS) if (saved[k] != null) $(k).checked = saved[k];
   if (saved.width) $("width").value = $("widthR").value = saved.width;
   if (saved.colors != null) $("colors").value = saved.colors;
+  if (saved.material && MATERIALS[saved.material]) { $("material").value = saved.material; $("materialTip").textContent = MATERIALS[saved.material].tip; }
+  if (saved.patchColor) $("patchColor").value = saved.patchColor;
 }
+$("patchOpts").hidden = !$("patch").checked;
 function saveSettings() {
-  const s = { width: +$("width").value, colors: +$("colors").value };
+  const s = { width: +$("width").value, colors: +$("colors").value, material: $("material").value, patchColor: $("patchColor").value };
   for (const k of NUMERIC) s[k] = +$(k).value;
   for (const k of CHECKS) s[k] = $(k).checked;
   store.set("settings", s);
@@ -147,7 +166,9 @@ function saveSettings() {
 $("widthR").oninput = () => { $("width").value = $("widthR").value; noteHeight(); saveSettings(); redigitize(350); };
 $("width").onchange = () => { $("width").value = clamp(+$("width").value || 100, 20, 400); $("widthR").value = $("width").value; noteHeight(); saveSettings(); redigitize(); };
 for (const k of [...NUMERIC, "colors"]) $(k).addEventListener("change", () => { saveSettings(); redigitize(); });
-for (const k of CHECKS) $(k).addEventListener("change", () => { $("removeHoles").disabled = !$("removeBg").checked; saveSettings(); redigitize(); });
+for (const k of CHECKS) $(k).addEventListener("change", () => { $("removeHoles").disabled = !$("removeBg").checked; $("patchOpts").hidden = !$("patch").checked; saveSettings(); redigitize(); });
+$("material").addEventListener("change", () => { applyMaterial(); saveSettings(); redigitize(); });
+$("patchColor").addEventListener("change", () => { saveSettings(); redigitize(); });
 $("reset").onclick = () => { applyDefaults(); saveSettings(); redigitize(); };
 $("name").oninput = () => { state.name = $("name").value.replace(/[^A-Za-z0-9 _-]/g, "").slice(0, 16) || "design"; };
 
@@ -158,7 +179,7 @@ function noteHeight() {
   $("heightNote").textContent = `Height about ${Math.round((w * s.heightMM) / s.widthMM)} mm. Designs from 20 mm cap logos up to 400 mm jacket backs.`;
 }
 
-for (const [name, color] of FABRICS) {
+for (const [name, color] of FABRIC_COLORS) {
   const b = document.createElement("button");
   b.type = "button"; b.className = "sw"; b.style.background = color; b.title = name; b.setAttribute("aria-label", name + " fabric");
   b.setAttribute("aria-pressed", String(color === state.fabric));
@@ -174,7 +195,7 @@ $("fabrics").append(custom);
 // ---------- design with the user's thread colors ----------
 function threadColors() {
   const d = state.design;
-  return d.colors.map((c, i) => state.threadOverride[i] ?? c.hex);
+  return d.colors.map((c) => state.threadOverride[c.thread] ?? c.hex);
 }
 function designForExport() {
   const d = state.design;
@@ -191,7 +212,8 @@ function updateAll() {
   const stats = [
     ["Size", `${Math.round(d.widthMM)} × ${Math.round(d.heightMM)} mm`],
     ["Stitches", st.stitches.toLocaleString()],
-    ["Colors", st.colors],
+    ["Threads", st.colors],
+    ["Stops", st.stops],
     ["Trims", st.trims],
     ["Sewing time", h ? `${h} h ${m} min` : `~${Math.max(1, m)} min`],
   ];
@@ -209,14 +231,15 @@ function renderThreads() {
     const row = document.createElement("div");
     row.className = "thread";
     const n = document.createElement("span"); n.className = "n"; n.textContent = i + 1;
-    const inp = document.createElement("input"); inp.type = "color"; inp.value = cols[i]; inp.setAttribute("aria-label", `Thread ${i + 1} color`);
+    const inp = document.createElement("input"); inp.type = "color"; inp.value = cols[i]; inp.dataset.thread = c.thread; inp.setAttribute("aria-label", `Stop ${i + 1} thread color`);
     const t = document.createElement("div"); t.className = "t";
     const b = nearestThread(hexToRgb(cols[i]), PEC_THREADS), j = nearestThread(hexToRgb(cols[i]), JEF_THREADS);
     t.innerHTML = `<span class="mono"></span><small></small>`;
     t.children[0].textContent = cols[i].toUpperCase();
-    t.children[1].textContent = `Brother ${b.name} · Janome ${j.name}`;
+    const KIND = { placement: "Guide line: machine stops, place the twill", tackdown: "Tack-down and satin border", knockdown: "Knockdown (fabric color)", cutline: "Cutting line" };
+    t.children[1].textContent = (KIND[c.kind] ? KIND[c.kind] + " · " : "") + `Brother ${b.name} · Janome ${j.name}`;
     const s = document.createElement("span"); s.className = "muted mono"; s.style.fontSize = "12.5px"; s.textContent = c.stitches.toLocaleString();
-    inp.oninput = () => { state.threadOverride[i] = inp.value; t.children[0].textContent = inp.value.toUpperCase(); const nb = nearestThread(hexToRgb(inp.value), PEC_THREADS), nj = nearestThread(hexToRgb(inp.value), JEF_THREADS); t.children[1].textContent = `Brother ${nb.name} · Janome ${nj.name}`; draw(); };
+    inp.oninput = () => { state.threadOverride[c.thread] = inp.value; for (const other of $("threads").querySelectorAll(`input[data-thread="${c.thread}"]`)) other.value = inp.value; t.children[0].textContent = inp.value.toUpperCase(); const nb = nearestThread(hexToRgb(inp.value), PEC_THREADS), nj = nearestThread(hexToRgb(inp.value), JEF_THREADS); t.children[1].textContent = `Brother ${nb.name} · Janome ${nj.name}`; draw(); };
     row.append(n, inp, t, s);
     return row;
   }));
