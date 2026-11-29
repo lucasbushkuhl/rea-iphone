@@ -183,10 +183,6 @@ function designMask(img, bgLab, tol = 9, holes = false) {
   const mask = new Uint8Array(w * h);
   for (let i = 0; i < w * h; i++) mask[i] = data[i * 4 + 3] >= 128 ? 1 : 0;
   if (!bgLab) return mask;
-  if (holes) {
-    for (let i = 0; i < w * h; i++) { const o = i * 4; if (mask[i] && dE(rgbToLab(data[o], data[o + 1], data[o + 2]), bgLab) < tol) mask[i] = 0; }
-    return mask;
-  }
   const isBg = (i) => { const o = i * 4; return mask[i] === 1 && dE(rgbToLab(data[o], data[o + 1], data[o + 2]), bgLab) < tol; };
   const stack = [];
   const seed = (i) => { if (isBg(i)) { mask[i] = 0; stack.push(i); } };
@@ -199,6 +195,9 @@ function designMask(img, bgLab, tol = 9, holes = false) {
     if (y > 0) seed(i - w);
     if (y < h - 1) seed(i + w);
   }
+  // Enclosed background (letter counters): only a close match counts, so a
+  // cream or off-white part of the design inside it is kept.
+  if (holes) for (let i = 0; i < w * h; i++) { const o = i * 4; if (mask[i] && dE(rgbToLab(data[o], data[o + 1], data[o + 2]), bgLab) < Math.min(tol, 4)) mask[i] = 0; }
   return mask;
 }
 
@@ -323,7 +322,7 @@ function labelPixels(img, mask, palette) {
 // ringing, anti-aliasing against a removed background) are folded into
 // their neighbors. Real thin details are many pixels wide at 0.1 mm per
 // pixel, so few of their pixels touch an edge.
-function dropEdgeColors(labels, w, h, palette) {
+function dropEdgeColors(labels, w, h, palette, bgLab = null) {
   const area = new Map(), edge = new Map();
   let total = 0;
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
@@ -334,9 +333,12 @@ function dropEdgeColors(labels, w, h, palette) {
     if ((x > 0 && labels[i - 1] !== l) || (x < w - 1 && labels[i + 1] !== l) || (y > 0 && labels[i - w] !== l) || (y < h - 1 && labels[i + w] !== l)) edge.set(l, (edge.get(l) ?? 0) + 1);
   }
   const near = (l, d) => palette.some((p, j) => j !== l && area.has(j) && dE(p, palette[l]) < d);
+  // Anti-aliasing against a removed background: a color between a thread and
+  // the background color, living on edges (small text's gray halo).
+  const nearBg = (l) => bgLab && palette.some((p, j) => { if (j === l || !area.has(j)) return false; const sd = segDist(palette[l], p, bgLab); return sd.dist < 10 && sd.t > 0.1 && sd.t < 0.9; });
   const drop = new Set([...area].filter(([l, a]) => {
     const share = a / total, ratio = (edge.get(l) ?? 0) / a;
-    return (share < 0.1 && ratio > 0.6 && near(l, 40)) || (share < 0.4 && ratio > 0.3 && near(l, 30));
+    return (share < 0.1 && ratio > 0.6 && near(l, 40)) || (share < 0.4 && ratio > 0.3 && near(l, 30)) || (share < 0.15 && ratio > 0.4 && nearBg(l));
   }).map(([l]) => l));
   if (!drop.size || drop.size === area.size) return;
   const PENDING = 254;
@@ -424,6 +426,84 @@ function absorbSpecks(labels, w, h, minPx) {
     }
     if (!changed) break;
   }
+}
+
+// Splits shapes that have a thick core and thin parts. rPx: satin half-width
+// in pixels. Returns true when any shape was split (ids are rewritten).
+function splitThickThin(ids, comps, dist, w, h, rPx, minPx) {
+  let next = comps.length, changed = false;
+  for (const c of comps) {
+    let maxD = 0;
+    for (let y = c.y0; y <= c.y1; y++) for (let x = c.x0; x <= c.x1; x++) { const i = y * w + x; if (ids[i] === c.id && dist[i] > maxD) maxD = dist[i]; }
+    if (maxD <= rPx + 1) continue; // all satin-width already
+    const bw = c.x1 - c.x0 + 1, bh = c.y1 - c.y0 + 1;
+    const core = new Uint8Array(bw * bh);
+    for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) { const i = (y + c.y0) * w + x + c.x0; if (ids[i] === c.id && dist[i] > rPx) core[y * bw + x] = 1; }
+    const thick = dilate(core, bw, bh, Math.ceil(rPx) + 1);
+    const thin = new Uint8Array(bw * bh);
+    let thinArea = 0;
+    for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) { const i = (y + c.y0) * w + x + c.x0; if (ids[i] === c.id && !thick[y * bw + x]) { thin[y * bw + x] = 1; thinArea++; } }
+    if (thinArea < minPx || thinArea < 0.2 * c.area) continue; // outlines, not just sharp tips
+    // Each connected thin piece big enough to sew becomes its own shape.
+    const seen = new Uint8Array(bw * bh);
+    for (let s0 = 0; s0 < bw * bh; s0++) {
+      if (!thin[s0] || seen[s0]) continue;
+      const piece = [s0]; seen[s0] = 1;
+      for (let k = 0; k < piece.length; k++) {
+        const q = piece[k], x = q % bw, y = (q - x) / bw;
+        for (const n of [x > 0 ? q - 1 : -1, x < bw - 1 ? q + 1 : -1, y > 0 ? q - bw : -1, y < bh - 1 ? q + bw : -1]) if (n >= 0 && thin[n] && !seen[n]) { seen[n] = 1; piece.push(n); }
+      }
+      if (piece.length < minPx) continue;
+      // Only long strokes (an outline, a stem): a corner tip is short.
+      let px0 = bw, py0 = bh, px1 = 0, py1 = 0;
+      for (const q of piece) { const x = q % bw, y = (q - x) / bw; if (x < px0) px0 = x; if (x > px1) px1 = x; if (y < py0) py0 = y; if (y > py1) py1 = y; }
+      if (Math.max(px1 - px0, py1 - py0) < 4 * rPx) continue;
+      const id = next++;
+      for (const q of piece) ids[(Math.floor(q / bw) + c.y0) * w + (q % bw) + c.x0] = id;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+// Rebuilds the shape list from an id map (ids may have gaps: renumbered).
+function rebuildComps(ids, labels, w, h) {
+  const map = new Map(), comps = [];
+  for (let i = 0; i < w * h; i++) {
+    const r = ids[i]; if (r < 0) continue;
+    let c = map.get(r);
+    if (!c) { c = { id: comps.length, label: labels[i], area: 0, x0: w, y0: h, x1: -1, y1: -1 }; map.set(r, c); comps.push(c); }
+    const x = i % w, y = (i - x) / w;
+    c.area++; if (x < c.x0) c.x0 = x; if (x > c.x1) c.x1 = x; if (y < c.y0) c.y0 = y; if (y > c.y1) c.y1 = y;
+    ids[i] = c.id;
+  }
+  return comps;
+}
+
+// Letters of one word: same thread, similar height, close together. If a
+// group mixes running stitch and satin, the majority (by count) wins.
+function unifyWords(comps, cell, o) {
+  const cand = comps.filter((c) => c.type === "run" || c.type === "satin");
+  const parent = cand.map((_, i) => i);
+  const find = (i) => { while (parent[i] !== i) i = parent[i] = parent[parent[i]]; return i; };
+  for (let i = 0; i < cand.length; i++) for (let j = i + 1; j < cand.length; j++) {
+    const a = cand[i], b = cand[j];
+    if (a.label !== b.label) continue;
+    const ha = a.y1 - a.y0 + 1, hb = b.y1 - b.y0 + 1;
+    if (Math.max(ha, hb) > 2 * Math.min(ha, hb) || Math.max(ha, hb) * cell > 15) continue; // lettering-sized only
+    const gx = Math.max(0, Math.max(a.x0, b.x0) - Math.min(a.x1, b.x1)), gy = Math.max(0, Math.max(a.y0, b.y0) - Math.min(a.y1, b.y1));
+    if (gx <= 0.6 * Math.max(ha, hb) && gy <= 0.3 * Math.max(ha, hb)) parent[find(i)] = find(j);
+  }
+  const groups = new Map();
+  cand.forEach((c, i) => { const r = find(i); (groups.get(r) ?? groups.set(r, []).get(r)).push(c); });
+  for (const g of groups.values()) {
+    if (g.length < 2) continue;
+    const runs = g.filter((c) => c.type === "run").length;
+    if (!runs || runs === g.length) continue;
+    const type = runs * 2 > g.length ? "run" : "satin";
+    for (const c of g) c.type = type;
+  }
+  void o;
 }
 
 function removeHairlines(labels, ids, comps, dist, w, h, maxWidthPx) {
@@ -1336,7 +1416,7 @@ export function digitize(image, options = {}) {
   const paletteLab = buildPalette(img, mask, o);
   if (!paletteLab.length) throw new Error("Nothing to stitch after removing the background.");
   let labels = labelPixels(img, mask, paletteLab);
-  if (!(o.colors > 0)) dropEdgeColors(labels, gw, gh, paletteLab);
+  if (!(o.colors > 0)) dropEdgeColors(labels, gw, gh, paletteLab, bgLab);
   labels = majorityFilter(labels, gw, gh);
   absorbSpecks(labels, gw, gh, Math.max(4, o.minArea / (cell * cell)));
   let { ids, comps } = components(labels, gw, gh);
@@ -1348,6 +1428,14 @@ export function digitize(image, options = {}) {
     dist = distanceField(ids, gw, gh);
   }
   if (!comps.length) throw new Error("Nothing to stitch: every detail is too small to sew at this size. Make the design larger or lower the smallest shape setting.");
+
+  // Shapes that are wide in one place and thin elsewhere (a fill with its
+  // outline strokes attached, ears on a head outline) are split: the thick
+  // core is filled, the thin strokes become their own satins.
+  if (splitThickThin(ids, comps, dist, gw, gh, (o.satinMaxWidth / 2) / cell, Math.max(4, o.minArea / (cell * cell)))) {
+    comps = rebuildComps(ids, labels, gw, gh);
+    dist = distanceField(ids, gw, gh);
+  }
 
   const pcPx = o.pullComp / cell;
   const extend = (rows) => { for (const runs of rows) for (const r of runs) { r.u0 -= pcPx; r.u1 += pcPx; } return rows; };
@@ -1363,6 +1451,9 @@ export function digitize(image, options = {}) {
     c.type = Math.max(cell, (2 * typical - 1) * cell) <= o.runMaxWidth ? "run" : c.widthMM <= o.satinMaxWidth + 0.25 ? "satin" : "fill";
     c.cx = (c.x0 + c.x1) / 2; c.cy = (c.y0 + c.y1) / 2;
   }
+  // Neighboring letters of one thread (a word) share one stitch type, so a
+  // word isn't half running stitch and half satin.
+  unifyWords(comps, cell, o);
   const N = comps.length;
 
   // 6. Shading: pixels whose color lies between two threads become a blend
@@ -1387,7 +1478,10 @@ export function digitize(image, options = {}) {
   const enclosed = (r, p) => perim[r] > 0 && sharedOf(r, p) / perim[r] >= 0.8;
   // r is sewn after (on top of) q. A shape enclosed by another always goes
   // on top of it (a center on its ring, a star on its sky).
-  const onTop = (r, q) => (enclosed(r, q) && !enclosed(q, r) ? true : enclosed(q, r) && !enclosed(r, q) ? false : rank(comps[r]) < rank(comps[q]));
+  // A shape enclosed by a FILL goes on top of it (a star on its sky). An
+  // outline around a fill is not a background: the fill goes below it.
+  const encl = (r, q) => enclosed(r, q) && comps[q].type === "fill";
+  const onTop = (r, q) => (encl(r, q) && !encl(q, r) ? true : encl(q, r) && !encl(r, q) ? false : rank(comps[r]) < rank(comps[q]));
   const below = Array.from({ length: N }, () => []), above = Array.from({ length: N }, () => []);
   const minShared = Math.max(3, 0.5 / cell);
   // Tiny shapes (slivers, dots) don't force a thread revisit: they only
