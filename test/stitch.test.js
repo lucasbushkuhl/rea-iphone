@@ -143,9 +143,7 @@ test("gradients: two threads interlock in the blend zone", () => {
 test("patches and pile fabrics: guide line, tack-down and border first, cutting line last", () => {
   const d = digitize(layeredImage(), { widthMM: 100, patch: true, cutLine: true, fabric: "towel", knockdownColor: [200, 200, 200] });
   const kinds = d.colors.map((c) => c.kind);
-  assert.equal(kinds[0], "knockdown");
-  assert.equal(kinds[1], "placement");
-  assert.equal(kinds[2], "tackdown");
+  assert.deepEqual(kinds.slice(0, 4), ["baste", "knockdown", "placement", "tackdown"], "towel: baste the topping, knockdown, then the patch steps");
   assert.equal(kinds.at(-1), "cutline");
   assert.ok(Math.abs(d.widthMM - 100) < 2, `patch width ${d.widthMM}`);
   assert.ok(FABRICS.towel.knockdown && FABRICS.cap.centerOut && FABRICS.knit.pullComp > FABRICS.twill.pullComp);

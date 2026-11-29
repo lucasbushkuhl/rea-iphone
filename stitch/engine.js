@@ -76,15 +76,19 @@ export const FABRICS = Object.freeze({
     tip: "Medium cut-away or heavy tear-away. 75/11 sharp needle, 40 wt thread." },
   woven: { label: "Woven shirt / poplin / bag", fillSpacing: 0.28, fillStitch: 3.5, satinSpacing: 0.42, pullComp: 0.2, underlaySpacing: 1.8, nestMax: 3, knockdown: false, centerOut: false,
     tip: "Tear-away or light cut-away. 75/11 sharp needle." },
-  cap: { label: "Cap / hat", fillSpacing: 0.26, fillStitch: 3.5, satinSpacing: 0.4, pullComp: 0.25, underlaySpacing: 1.6, nestMax: 2, knockdown: false, centerOut: true,
+  cap: { label: "Cap / hat", fillSpacing: 0.26, fillStitch: 3.5, satinSpacing: 0.4, pullComp: 0.25, underlaySpacing: 1.6, nestMax: 2, knockdown: false, centerOut: true, satinMinWidth: 1.5,
     tip: "Cap backing (tear-away). Sewn from the center out so the front stays flat in the cap frame." },
   pique: { label: "Piqué polo", fillSpacing: 0.3, fillStitch: 3.5, satinSpacing: 0.45, pullComp: 0.3, underlaySpacing: 1.5, nestMax: 2, knockdown: false, centerOut: false,
     tip: "No-show mesh or medium cut-away; water-soluble topping for small text. 75/11 ballpoint needle." },
-  knit: { label: "Knit T-shirt / jersey", fillSpacing: 0.34, fillStitch: 3.5, satinSpacing: 0.45, pullComp: 0.35, underlaySpacing: 1.5, nestMax: 2, knockdown: false, centerOut: false,
+  knit: { label: "Knit T-shirt / jersey", fillSpacing: 0.34, fillStitch: 3.5, satinSpacing: 0.45, pullComp: 0.35, underlaySpacing: 1.5, nestMax: 2, knockdown: false, centerOut: false, baste: true,
     tip: "Cut-away (never tear-away on knits). 75/11 ballpoint needle. Keep large solid fills to a minimum." },
-  fleece: { label: "Fleece / sweatshirt", fillSpacing: 0.3, fillStitch: 3.5, satinSpacing: 0.45, pullComp: 0.4, underlaySpacing: 1.4, nestMax: 2, knockdown: true, centerOut: false, bean: true,
-    tip: "Cut-away plus water-soluble topping. Knockdown stitches keep the nap under the design." },
-  towel: { label: "Towel / terry / velvet (pile)", fillSpacing: 0.26, fillStitch: 3.5, satinSpacing: 0.42, pullComp: 0.4, underlaySpacing: 1.3, nestMax: 2, knockdown: true, centerOut: false, bean: true,
+  home: { label: "Home / soft (Embrilliance default density)", fillSpacing: 0.45, fillStitch: 3.5, satinSpacing: 0.45, pullComp: 0.2, underlaySpacing: 2.0, nestMax: 3, knockdown: false, centerOut: false,
+    tip: "Softer, lighter stitching (0.45 mm rows, about half the stitches of production twill work). Medium cut-away or tear-away." },
+  sweatshirt: { label: "Sweatshirt / hoodie", fillSpacing: 0.34, fillStitch: 3.5, satinSpacing: 0.45, pullComp: 0.35, underlaySpacing: 1.5, nestMax: 2, knockdown: false, centerOut: false, baste: true,
+    tip: "Hooped fusible tear-away plus cut-away; lay the fabric on relaxed, never stretched. Water-soluble topping, basted down. 75/11 ballpoint." },
+  fleece: { label: "Polar fleece / minky (pile)", fillSpacing: 0.3, fillStitch: 3.5, satinSpacing: 0.45, pullComp: 0.4, underlaySpacing: 1.4, nestMax: 2, knockdown: true, centerOut: false, bean: true, baste: true,
+    tip: "Cut-away plus water-soluble topping. Knockdown in the fabric color keeps the pile under the design." },
+  towel: { label: "Towel / terry / velvet (pile)", fillSpacing: 0.26, fillStitch: 3.5, satinSpacing: 0.42, pullComp: 0.4, underlaySpacing: 1.3, nestMax: 2, knockdown: true, centerOut: false, bean: true, baste: true,
     tip: "Tear-away or cut-away plus water-soluble topping. Knockdown stitches flatten the loops so outlines don't sink." },
   leather: { label: "Leather / vinyl", fillSpacing: 0.4, fillStitch: 4.0, satinSpacing: 0.5, pullComp: 0.1, underlaySpacing: 2.5, nestMax: 3, knockdown: false, centerOut: false,
     tip: "Every needle hole is permanent: lighter density, no hand trimming close to the stitching. Cut-away, 75/11 leather or sharp needle." },
@@ -1222,14 +1226,14 @@ export function digitize(image, options = {}) {
     newStop(o.basteColor ?? [230, 230, 230], "baste", "baste");
     plan.ownArea = null;
     plan.moveTo(box[0], box[1]);
-    for (const q of box.slice(1)) plan.runTo(q, 5);
+    for (const q of box.slice(1)) plan.runTo(q, 4); // long stitches, easy to unpick
   }
 
   // Pile fabrics: knockdown lattice first, in the fabric's color.
   const designPx = new Uint8Array(gw * gh);
   for (let i = 0; i < gw * gh; i++) designPx[i] = ids[i] >= 0 ? 1 : 0;
   if (o.knockdown) {
-    const kd = dilate(designPx, gw, gh, Math.round(2 / cell));
+    const kd = dilate(designPx, gw, gh, Math.round(3 / cell)); // Embrilliance default: 3 mm past the design
     const rgb = o.knockdownColor ?? [205, 205, 205];
     newStop(rgb, "knockdown", "knockdown");
     plan.ownArea = (x, y) => kd[y * gw + x] === 1;

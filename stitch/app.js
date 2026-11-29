@@ -14,7 +14,7 @@ const NUMERIC = ["fillSpacing", "fillStitch", "satinSpacing", "satinMaxWidth", "
 const PRESET_KEYS = ["fillSpacing", "fillStitch", "satinSpacing", "pullComp", "nestMax"];
 const CHECKS = ["removeBg", "removeHoles", "underlay", "ties", "blend", "patch", "cutLine", "baste"];
 // Sewing fields (mm) of common hoops.
-const HOOPS = [["4 × 4 in (100 × 100)", 100, 100], ["5 × 7 in (130 × 180)", 130, 180], ["6 × 10 in (160 × 260)", 160, 260], ["8 × 8 in (200 × 200)", 200, 200], ["8 × 12 in (200 × 300)", 200, 300], ["Cap (60 × 130)", 130, 60], ["Jacket back (360 × 350)", 360, 350]];
+const HOOPS = [["4 × 4 in (100 × 100)", 100, 100], ["5 × 7 in (130 × 180)", 130, 180], ["6 × 10 in (160 × 260)", 160, 260], ["8 × 8 in (200 × 200)", 200, 200], ["8 × 12 in (200 × 300)", 200, 300], ["Cap front, flat hat hoop (76 × 51)", 76, 51], ["Jacket back (360 × 350)", 360, 350]];
 const FABRIC_COLORS = [["White", "#f7f7f4"], ["Heather gray", "#b9bcc2"], ["Black", "#1b1c1f"], ["Navy", "#1f2a44"], ["Red", "#a8212c"], ["Khaki", "#c8b48a"], ["Forest", "#2f4a36"]];
 
 const state = {
@@ -60,6 +60,8 @@ function options() {
   o.patchColor = hexToRgb($("patchColor").value);
   o.knockdownColor = hexToRgb(state.fabric);
   o.baste = $("baste").checked;
+  // Basting thread that stands out from the fabric, so it is easy to remove.
+  o.basteColor = luminance(state.fabric) > 0.5 ? [220, 30, 120] : [255, 230, 40];
   return o;
 }
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -143,6 +145,7 @@ $("hoop").onchange = () => { store.set("hoop", +$("hoop").value); if (state.desi
 function applyMaterial() {
   const m = MATERIALS[$("material").value];
   for (const k of PRESET_KEYS) $(k).value = m[k];
+  $("baste").checked = !!m.baste;
   $("materialTip").textContent = m.tip + (m.knockdown ? " Knockdown stitches are added in the fabric color." : "") + (m.centerOut ? "" : "");
 }
 function applyDefaults() {
