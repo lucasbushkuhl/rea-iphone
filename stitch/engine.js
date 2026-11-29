@@ -285,6 +285,25 @@ function buildPalette(img, mask, opts) {
     if (bi < 0) break;
     pal[bi] = merge(pal[bi], pal[bj]); pal.splice(bj, 1);
   }
+  // Share of a palette color's pixels whose four neighbors have it too.
+  const solid = (k) => {
+    const near = new Map();
+    for (const key of bins.keys()) {
+      const [r, g, b, n] = bins.get(key), lab = rgbToLab(Math.round(r / n), Math.round(g / n), Math.round(b / n));
+      let bj = 0, bd = Infinity;
+      for (let j = 0; j < pal.length; j++) { const d = dE(lab, pal[j].lab); if (d < bd) { bd = d; bj = j; } }
+      near.set(key, bj);
+    }
+    const at = (i) => { if (!mask[i]) return -1; const o = i * 4; return near.get(((data[o] >> 3) << 10) | ((data[o + 1] >> 3) << 5) | (data[o + 2] >> 3)); };
+    let all = 0, inner = 0;
+    for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+      const i = y * w + x;
+      if (at(i) !== k) continue;
+      all++;
+      if (at(i - 1) === k && at(i + 1) === k && at(i - w) === k && at(i + w) === k) inner++;
+    }
+    return inner >= 200 && inner >= 0.4 * all;
+  };
   if (!fixed) {
     for (;;) {
       pal.sort((a, b) => b.w - a.w);
@@ -294,11 +313,16 @@ function buildPalette(img, mask, opts) {
         if (share < 0.004) { drop = i; break; }
         if (share > 0.06) continue;
         const anchors = opts.bgLab ? [...pal, { lab: opts.bgLab, w: Infinity }] : pal;
-        for (let a = 0; a < anchors.length && drop < 0; a++) for (let b = a + 1; b < anchors.length; b++) {
+        let between = false;
+        for (let a = 0; a < anchors.length && !between; a++) for (let b = a + 1; b < anchors.length; b++) {
           if (a === i || b === i || anchors[a].w < p.w * 2 || anchors[b].w < p.w * 2) continue;
           const s = segDist(p.lab, anchors[a].lab, anchors[b].lab);
-          if (s.dist < 12 && s.t > 0.05 && s.t < 0.95) { drop = i; break; }
+          if (s.dist < 12 && s.t > 0.05 && s.t < 0.95) { between = true; break; }
         }
+        // An in-between shade is only anti-aliasing if it lives along edges.
+        // One that forms solid areas (an eye white, a highlight) is a real
+        // detail color and keeps its own thread.
+        if (between && !solid(i)) drop = i;
       }
       if (drop < 0) break;
       pal.splice(drop, 1);
@@ -1192,12 +1216,13 @@ function sewChains_(plan, chains, scan, kind) {
       // filter keeps (rows are ~0.22 mm apart), so it would be dropped and
       // the thread would cut diagonally to the row's first inner needle
       // point, leaving a sliver of the edge bare on every other row. The
-      // row instead starts just far enough along that the turn is kept.
+      // row instead starts just far enough along that the turn is kept, with
+      // room for the 0.1 mm rounding of the file (0.42 mm before rounding).
       if (plan.pen && kind === "fill") {
         const room = Math.abs(ub - ua) * 0.25;
         for (let t = 0; t <= room; t += 0.05 / cell) {
           const q = plan.mm(scan.toXY(ua + dir * t, v));
-          if (Math.hypot(q[0] - plan.pen[0], q[1] - plan.pen[1]) >= 0.32) { ua += dir * t; break; }
+          if (Math.hypot(q[0] - plan.pen[0], q[1] - plan.pen[1]) >= 0.42) { ua += dir * t; break; }
         }
       }
       plan.stitch(plan.mm(scan.toXY(ua, v)));
@@ -1282,6 +1307,10 @@ function sewRun_(plan, path, stepMM, bean) {
 function findBlends(img, labels, palette, w, h, A, B, T) {
   const cache = new Map();
   const raw = new Uint8Array(w * h);
+  // Only threads that are still in the design (a color folded away at
+  // clean-up has no shapes: rows given to it would be gaps).
+  const present = new Uint8Array(palette.length);
+  for (let i = 0; i < w * h; i++) if (labels[i] !== BG) present[labels[i]] = 1;
   for (let i = 0; i < w * h; i++) {
     const l = labels[i];
     if (l === BG) continue;
@@ -1294,7 +1323,7 @@ function findBlends(img, labels, palette, w, h, A, B, T) {
       if (dl > 5) {
         let bd = Infinity;
         for (let j = 0; j < palette.length; j++) {
-          if (j === l) continue;
+          if (j === l || !present[j]) continue;
           const s = segDist(lab, palette[l], palette[j]);
           if (s.t > 0.12 && s.t < 0.88 && s.dist < Math.min(0.5 * dl, 9) && s.dist < bd) { bd = s.dist; r = [j, s.t]; }
         }
@@ -1701,10 +1730,43 @@ export function digitize(image, options = {}) {
   // Tiny shapes (slivers, dots) don't force a thread revisit: they only
   // wait for the shape that encloses them.
   const tiny = (r) => comps[r].area * cell * cell < 4;
+  // The outline thread: the color whose thin shapes (satin and run) border
+  // the most other colors, like the black line art of a cartoon. As a
+  // professional sews it, the outline goes on top of everything it touches
+  // and comes last, covering every edge where two colors meet.
+  const thin = (c) => c.type !== "fill";
+  let outline = -1;
+  {
+    const per = new Map(); let all = 0;
+    for (const [k, v] of shared) {
+      const a = Math.floor(k / N), b = k % N;
+      if (comps[a].label === comps[b].label) continue;
+      all += v;
+      for (const [r, q] of [[a, b], [b, a]]) if (thin(comps[r])) per.set(comps[r].label, (per.get(comps[r].label) ?? 0) + v);
+    }
+    const thinArea = new Map(), area = new Map();
+    for (const c of comps) { area.set(c.label, (area.get(c.label) ?? 0) + c.area); if (thin(c)) thinArea.set(c.label, (thinArea.get(c.label) ?? 0) + c.area); }
+    let best = 0;
+    for (const [l, v] of per) if (v > best && v >= 0.3 * all && (thinArea.get(l) ?? 0) >= 0.4 * area.get(l)) { best = v; outline = l; }
+  }
+  const isOutline = (c) => c.label === outline && thin(c);
+  // Hard edges must hold (a detail on the shape that encloses it, satins
+  // and line art over fills, the outline over its neighbors). Two fills or
+  // two satins of different colors that only touch can go either way: the
+  // one sewn first goes below (and extends under the other), so the order
+  // that needs the fewest thread changes wins.
+  const soft = Array.from({ length: N }, () => []);
+  const softEdge = (a, b) => {
+    const A = comps[a], B = comps[b];
+    if (A.label === B.label || A.type !== B.type || A.type === "run") return false;
+    if (enclosed(a, b) || enclosed(b, a) || isOutline(A) || isOutline(B) || hasBlend[a] || hasBlend[b]) return false;
+    return true;
+  };
   for (const [k, v] of shared) {
     if (v < minShared) continue;
     const a = Math.floor(k / N), b = k % N;
-    const [top, bot] = onTop(a, b) ? [a, b] : [b, a];
+    if (softEdge(a, b)) { soft[a].push(b); soft[b].push(a); continue; }
+    const [top, bot] = isOutline(comps[a]) !== isOutline(comps[b]) && !encl(isOutline(comps[a]) ? a : b, isOutline(comps[a]) ? b : a) ? (isOutline(comps[a]) ? [a, b] : [b, a]) : onTop(a, b) ? [a, b] : [b, a];
     if (tiny(top) && !enclosed(top, bot)) continue;
     below[top].push(bot); above[bot].push(top);
   }
@@ -1772,6 +1834,51 @@ export function digitize(image, options = {}) {
     const i = yi * gw + xi;
     return ids[i] === id && blendA[i] < 0 && (insetPx <= 0 || dist[i] >= insetPx);
   };
+
+  // Fill angles, as a professional sets them: rows along the shape's length
+  // (a tongue lengthwise, an ear along the ear), and touching fills at
+  // clearly different angles so neighbors catch the light differently.
+  // Fewer sections (fewer travels) still count. Blends share one angle.
+  const fillAngle = new Float64Array(N).fill(Math.PI / 4);
+  {
+    const fills = comps.filter((c) => c.type === "fill" && !hasBlend[c.id]).sort((a, b) => b.area - a.area);
+    const near = Array.from({ length: N }, () => []);
+    for (const [k, v] of shared) { if (v < minShared) continue; const a = Math.floor(k / N), b = k % N; near[a].push(b); near[b].push(a); }
+    const chosen = new Map();
+    const cands = []; for (let k = 0; k < 12; k++) cands.push((k * Math.PI) / 12);
+    for (const c of fills) {
+      let sx = 0, sy = 0, n = 0;
+      for (let y = c.y0; y <= c.y1; y++) for (let x = c.x0; x <= c.x1; x++) if (ids[y * gw + x] === c.id) { sx += x; sy += y; n++; }
+      const mx = sx / n, my = sy / n; let xx = 0, yy = 0, xy = 0;
+      for (let y = c.y0; y <= c.y1; y++) for (let x = c.x0; x <= c.x1; x++) if (ids[y * gw + x] === c.id) { xx += (x - mx) ** 2; yy += (y - my) ** 2; xy += (x - mx) * (y - my); }
+      const axis = 0.5 * Math.atan2(2 * xy, xx - yy);
+      const tr = xx + yy, det = Math.sqrt(Math.max(0, ((xx - yy) / 2) ** 2 + xy * xy));
+      const elong = Math.sqrt((tr / 2 + det) / Math.max(1e-9, tr / 2 - det)); // long / short axis
+      const inside = inComp(c.id);
+      const box = { x0: c.x0, y0: c.y0, x1: c.x1, y1: c.y1 };
+      const secs = cands.map((a) => { const sc = scanRows(inside, box, a, 1.5 / cell, 1); return chainRuns(sc.rows, [c.cx, c.cy], sc.toXY, (4 * 1.5) / cell).length; });
+      const nMin = Math.min(...secs);
+      // Neighbors: fills that touch it, or that only an outline (a satin or
+      // run between them) separates from it.
+      const nb = new Map();
+      for (const q of near[c.id]) {
+        if (chosen.has(q)) nb.set(q, Math.max(nb.get(q) ?? 0, sharedOf(c.id, q)));
+        if (comps[q].type !== "fill") for (const f of near[q]) if (f !== c.id && chosen.has(f)) nb.set(f, Math.max(nb.get(f) ?? 0, Math.min(sharedOf(c.id, q), sharedOf(q, f))));
+      }
+      const nbrs = [...nb].map(([q, v]) => [chosen.get(q), v]);
+      const tot = nbrs.reduce((t, [, v]) => t + v, 0) || 1;
+      const diff = (a, b) => { const d = Math.abs(a - b) % Math.PI; return Math.min(d, Math.PI - d); };
+      let best = 0, bv = Infinity;
+      cands.forEach((a, k) => {
+        let v = 0.6 * (secs[k] - nMin);
+        v += Math.min(3, elong - 1) * 2 * Math.sin(diff(a, axis)) ** 2;
+        for (const [b, w] of nbrs) { const d = diff(a, b); if (d < Math.PI / 6) v += (4 * (Math.PI / 6 - d)) / (Math.PI / 6) * (w / tot); }
+        v += 0.05 * Math.sin(2 * diff(a, Math.PI / 4)) ** 2; // ties: the classic 45 degrees
+        if (v < bv) { bv = v; best = a; }
+      });
+      chosen.set(c.id, best); fillAngle[c.id] = best;
+    }
+  }
 
   // 8. Sewing order: layer by layer, batching colors so a thread is only
   //    revisited when layering requires it; nearest shape next (or from the
@@ -1991,26 +2098,57 @@ export function digitize(image, options = {}) {
   }
 
   const remaining = below.map((b) => b.length);
+  const hardAbove = above.map((a) => a.slice()); // soft edges are added to above[] as shapes are sewn
   const avail = new Set(comps.filter((c) => remaining[c.id] === 0).map((c) => c.id));
+  // Next thread: the one with the most area ready to sew, minus what is
+  // still blocked (so a color isn't started only to be revisited). Threads
+  // that can be finished in this stop come first; the outline waits until
+  // every other thread that can go is done.
+  const scoreLabels = (av, sw) => {
+    const score = new Map(), blocked = new Map();
+    for (const r of av) score.set(comps[r].label, (score.get(comps[r].label) ?? 0) + comps[r].area);
+    for (const c of comps) if (!sw[c.id] && !av.has(c.id) && score.has(c.label)) blocked.set(c.label, (blocked.get(c.label) ?? 0) + c.area);
+    const outlineOnly = (l) => l === outline && score.size > 1 && [...av].every((r) => comps[r].label !== l || isOutline(comps[r]));
+    const out = new Map();
+    for (const [l, a] of score) out.set(l, (outlineOnly(l) ? -1e13 : 0) + (blocked.has(l) ? 0 : 1e12) + a - 0.5 * (blocked.get(l) ?? 0));
+    return out;
+  };
+  const bestOf = (sc) => { let bl = -1, bs = -Infinity; for (const [l, v] of sc) if (v > bs) { bs = v; bl = l; } return bl; };
+  const release = (av, sw, rem) => { let br = -1, bv = Infinity; for (const c of comps) if (!sw[c.id] && rem[c.id] < bv) { bv = rem[c.id]; br = c.id; } av.add(br); };
+  // Thread stops needed from here if `first` is sewn next and the plain
+  // rule above picks every thread after it (layering only: the order within
+  // a thread doesn't change the count).
+  const stopsIf = (first) => {
+    const rem = remaining.slice(), sw = sewn.slice(), av = new Set(avail);
+    let left = 0; for (let r = 0; r < N; r++) if (!sw[r]) left++;
+    let cur = first, n = 1;
+    while (left > 0) {
+      if (!av.size) release(av, sw, rem);
+      let cand = [...av].filter((r) => comps[r].label === cur);
+      if (!cand.length) { cur = bestOf(scoreLabels(av, sw)); n++; cand = [...av].filter((r) => comps[r].label === cur); }
+      for (const r of cand) { av.delete(r); sw[r] = 1; left--; for (const q of hardAbove[r]) if (--rem[q] === 0 && !sw[q]) av.add(q); }
+    }
+    return n;
+  };
   const center = [gw / 2, gh / 2];
   let done = 0;
   while (done < N) {
     if (!avail.size) {
       // A layering cycle (rare): release the shape with the fewest waits.
-      let br = -1, bv = Infinity;
-      for (const c of comps) if (!sewn[c.id] && remaining[c.id] < bv) { bv = remaining[c.id]; br = c.id; }
-      avail.add(br);
+      release(avail, sewn, remaining);
     }
     let cand = [...avail].filter((r) => comps[r].label === curLabel);
     if (!cand.length) {
-      // Next thread: the one with the most area ready to sew, minus what is
-      // still blocked (so a color isn't started only to be revisited).
-      // Threads that can be finished in this stop come first.
-      const score = new Map(), blocked = new Map();
-      for (const r of avail) score.set(comps[r].label, (score.get(comps[r].label) ?? 0) + comps[r].area);
-      for (const c of comps) if (!sewn[c.id] && !avail.has(c.id) && score.has(c.label)) blocked.set(c.label, (blocked.get(c.label) ?? 0) + c.area);
-      let bl = -1, bs = -Infinity;
-      for (const [l, a] of score) { const s = (blocked.has(l) ? 0 : 1e12) + a - 0.5 * (blocked.get(l) ?? 0); if (s > bs) { bs = s; bl = l; } }
+      // Next thread: the one that leaves the fewest thread changes for the
+      // whole design (each choice is played out to the end), then the plain
+      // rule's favorite. The outline still comes last.
+      const sc = scoreLabels(avail, sewn);
+      let bl = -1, bn = Infinity, bs = -Infinity;
+      for (const [l, v] of sc) {
+        const n = v < -1e12 ? Infinity : stopsIf(l);
+        if (n < bn || (n === bn && v > bs)) { bn = n; bs = v; bl = l; }
+      }
+      if (bl < 0) bl = bestOf(sc);
       curLabel = bl;
       newStop(labToRgb(...paletteLab[bl]), bl);
       cand = [...avail].filter((r) => comps[r].label === curLabel);
@@ -2023,10 +2161,13 @@ export function digitize(image, options = {}) {
       if (d < nd) { nd = d; next = r; }
     }
     avail.delete(next);
+    comps[next].stop = stops.length - 1;
+    // Soft neighbors still to come go on top of this shape.
+    for (const r of soft[next]) if (!sewn[r]) { above[next].push(r); below[r].push(next); }
     sewShape(comps[next]);
     sewn[next] = 1; done++;
     // (A shape released early from a layering cycle is already sewn.)
-    for (const r of above[next]) if (--remaining[r] === 0 && !sewn[r]) avail.add(r);
+    for (const r of hardAbove[next]) if (--remaining[r] === 0 && !sewn[r]) avail.add(r);
   }
 
   if (o.stipple) {
@@ -2057,7 +2198,10 @@ export function digitize(image, options = {}) {
     plan.tag = c.id;
     plan.layLabel = c.label + 1;
     plan.entering = true;
-    if (c.type === "run") { plan.laying = true; sewRun(plan, skeletonPath(c, ids, gw, penPx()), o.runStitch, o.bean); plan.laying = false; return; }
+    // A line drawn 0.6 mm or wider (a highlight, a whisker) is sewn as a
+    // bean (triple) stitch: a single run is a hairline that sinks into the
+    // fabric and looks broken next to satin and fill.
+    if (c.type === "run") { plan.laying = true; sewRun(plan, skeletonPath(c, ids, gw, penPx()), o.runStitch, o.bean || c.widthMM >= 0.6); plan.laying = false; return; }
     if (c.type === "satin") { plan.ownArea = (x, y) => ids[y * gw + x] === c.id; sewSatinShape(c, ids, dist, o.underlay); return; }
     if (c.applique) {
       // Cover: a satin band over the fabric's raw edge (no underlay: the
@@ -2071,17 +2215,8 @@ export function digitize(image, options = {}) {
     const inside = inFill(c);
     plan.ownArea = (x, y) => inside(x + 0.5, y + 0.5);
     const box = fillMask(c).box;
-    // Fill angle: blends share one angle; otherwise the one of four that
-    // needs the fewest sections (fewer travels, cleaner fill).
-    let angle = Math.PI / 4;
-    if (!hasBlend[c.id]) {
-      let bestN = Infinity;
-      for (const a of [Math.PI / 4, 0, Math.PI / 2, (3 * Math.PI) / 4]) {
-        const sc = scanRows(inside, box, a, 1.5 / cell, 1);
-        const ch = chainRuns(sc.rows, penPx(), sc.toXY, (4 * 1.5) / cell);
-        if (ch.length < bestN - 0.5) { bestN = ch.length; angle = a; }
-      }
-    }
+    // Fill angle: chosen per shape above (blends share one angle).
+    const angle = fillAngle[c.id];
     if (o.underlay) {
       // Edge run first (even coverage at the edges, as a crayon works the
       // outline), then the crossing tatami lattice.
@@ -2341,7 +2476,7 @@ export function digitize(image, options = {}) {
   design.timeMs = Date.now() - t0;
   // Benchmark/debug: the working grid and shapes, so a checker can verify
   // where every stitch lands (ops then carry [.., shapeId, mode]).
-  if (o.trace) design.trace = { trims: plan.trimLog ?? [], cell, gw, gh, ids, dist, blendA, blendB, comps: comps.map((c) => ({ label: c.label, type: c.type, area: c.area, widthMM: c.widthMM })), offsetX: -cx, offsetY: -cy };
+  if (o.trace) design.trace = { trims: plan.trimLog ?? [], cell, gw, gh, ids, dist, blendA, blendB, comps: comps.map((c) => ({ label: c.label, type: c.type, area: c.area, widthMM: c.widthMM, below: below[c.id], stop: c.stop, x0: c.x0, y0: c.y0, x1: c.x1, y1: c.y1 })), offsetX: -cx, offsetY: -cy };
   return design;
 }
 

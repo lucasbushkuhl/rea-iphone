@@ -211,6 +211,59 @@ test("fill edges: every tatami row reaches the edge", () => {
   assert.ok(bare / n < 0.055, `${bare} of ${n} points along the edges bare`);
 });
 
+// A cartoon: two fills of different colors side by side, a light eye on one
+// of them, a small tan patch on the purple, all drawn with a black outline.
+// As a professional digitizes it: the outline goes last (over every color
+// edge), each color is sewn in one stop where layering allows, touching
+// fills get different angles, and the eye white (a color between tan and
+// lavender) keeps its own thread instead of being folded away as
+// anti-aliasing.
+function cartoon() {
+  const S = 10, W = 80 * S, H = 60 * S, data = new Uint8ClampedArray(W * H * 4);
+  const put = (x, y, [r, g, b]) => { const o = (y * W + x) * 4; data[o] = r; data[o + 1] = g; data[o + 2] = b; data[o + 3] = 255; };
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const X = x / S, Y = y / S;
+    const head = Math.hypot((X - 30) / 22, (Y - 30) / 24) <= 1, muzzle = Math.hypot((X - 55) / 18, (Y - 36) / 12) <= 1;
+    const headIn = Math.hypot((X - 30) / 20.5, (Y - 30) / 22.5) <= 1, muzzleIn = Math.hypot((X - 55) / 16.5, (Y - 36) / 10.5) <= 1;
+    let c = null;
+    if (head || muzzle) c = [0, 0, 0];
+    if (headIn && !muzzle) c = [14, 2, 27];
+    if (muzzleIn) c = [174, 131, 110];
+    if (Math.hypot(X - 22, Y - 20) <= 4) c = [0, 0, 0];
+    if (Math.hypot(X - 22, Y - 20) <= 3) c = [168, 147, 147];
+    if (Math.hypot(X - 22, Y - 20) <= 1.2) c = [0, 0, 0];
+    if (Math.hypot(X - 18, Y - 40) <= 3.5) c = [174, 131, 110];
+    if (Math.abs(X - 12) <= 0.5 && Y > 26 && Y < 34) c = [130, 117, 143];
+    put(x, y, c ?? [255, 255, 255]);
+  }
+  return { width: W, height: H, data };
+}
+
+test("cartoon: outline last, one stop per color, varied fill angles, eye white kept", () => {
+  const d = digitize(cartoon(), { widthMM: 80, trace: true });
+  const hexes = d.colors.map((c) => c.hex);
+  const black = hexes.findIndex((h) => parseInt(h.slice(1, 3), 16) < 20 && parseInt(h.slice(5, 7), 16) < 20);
+  assert.ok(black >= 0, hexes.join(" "));
+  assert.equal(hexes.at(-1), hexes[black], `outline sewn last: ${hexes.join(" ")}`);
+  const distinct = new Set(hexes).size;
+  assert.ok(distinct >= 5, `eye white and highlight keep their threads: ${hexes.join(" ")}`);
+  assert.ok(d.stats.stops <= distinct + 1, `${d.stats.stops} stops for ${distinct} colors: ${hexes.join(" ")}`);
+  // Fill angles: the tan and purple fills (rows of top stitching) differ.
+  const ang = new Map();
+  let prev = null;
+  for (const [cmd, x, y, , tag, m] of d.ops) {
+    if (cmd === CMD.STITCH && prev && m === "" && d.trace.comps[tag]?.type === "fill") {
+      const L = Math.hypot(x - prev[0], y - prev[1]);
+      if (L > 2) { const a = (Math.atan2(y - prev[1], x - prev[0]) + Math.PI) % Math.PI; const k = d.trace.comps[tag].label; (ang.get(k) ?? ang.set(k, []).get(k)).push(a); }
+    }
+    if (cmd === CMD.STITCH || cmd === CMD.JUMP) prev = [x, y];
+  }
+  const med = [...ang.values()].filter((v) => v.length > 100).map((v) => v.sort((a, b) => a - b)[v.length >> 1]);
+  assert.ok(med.length >= 2, "two fills");
+  const diff = Math.abs(med[0] - med[1]) % Math.PI;
+  assert.ok(Math.min(diff, Math.PI - diff) > Math.PI / 8, `fill angles ${med.map((a) => Math.round((a * 180) / Math.PI))}`);
+});
+
 test("gradients: two threads interlock in the blend zone", () => {
   const W = 400, H = 200, data = new Uint8ClampedArray(W * H * 4);
   const A = [240, 200, 50], B = [200, 40, 40];
