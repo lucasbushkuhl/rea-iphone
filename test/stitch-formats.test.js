@@ -6,7 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { finish, digitize, CMD } from "../stitch/engine.js";
-import { writeDST, writePES, writeJEF, writeEXP, nearestThread, PEC_THREADS, JEF_THREADS } from "../stitch/formats.js";
+import { writeDST, writePES, writeJEF, writeEXP, nearestThread, pesThreads, PEC_THREADS, JEF_THREADS } from "../stitch/formats.js";
 
 const latin1 = (u8) => Buffer.from(u8).toString("latin1");
 const i32 = (b, o) => b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24);
@@ -136,7 +136,7 @@ function decodePES(buf, { colorsExpected } = {}) {
   };
   for (;;) {
     assert.ok(i < B.length, "stitch block ends with 0xFF");
-    if (B[i] === 0xff) { i++; break; }
+    if (B[i] === 0xff) { assert.equal(B[i + 1], 0x00, "end of stitches reads as FF 00 (pyembroidery, Embrilliance)"); i++; break; }
     if (B[i] === 0xfe) {
       assert.equal(B[i + 1], 0xb0); assert.equal(B[i + 2], toggle, "color change byte alternates 2, 1, 2, ...");
       toggle = 3 - toggle; i += 3; t.color(); continue;
@@ -255,17 +255,21 @@ function checkAll(d, { label = "AUDIT", trimJumps = 3 } = {}) {
   assert.deepEqual(strip(pes.tokens), strip(down.tokens), "PEC needle path");
   assert.deepEqual(pes.end, down.end);
   assert.deepEqual(pes.tokens.map((k) => !!k.trim), down.tokens.map((k) => !!k.trim), "PEC trims flagged where the design trims");
-  assert.deepEqual(pes.palette, d.colors.map((c) => nearestThread(c.rgb, PEC_THREADS).index));
+  assert.deepEqual(pes.palette, pesThreads(d.colors).pec);
+  // One PEC number per thread: same color, same number; different colors, different numbers.
+  d.colors.forEach((a, i) => d.colors.forEach((b, j) => { if (pes.palette.length < 62) assert.equal(a.hex === b.hex, pes.palette[i] === pes.palette[j], `stops ${i} and ${j}`); }));
   const ed = pathExtents(down.tokens);
   assert.deepEqual([pes.width, pes.height], [ed.maxX - ed.minX, ed.maxY - ed.minY], "PEC width/height");
   assert.deepEqual([pes.startX, pes.startY], [0 - ed.minX, 0 - ed.minY], "PEC start point from the top-left");
   for (const f of pes.forms) if (f.dx >= -64 && f.dx <= 63 && f.dy >= -64 && f.dy <= 63) assert.ok(f.short, `short form for ${f.dx},${f.dy}`);
   assert.equal(pes.label, label.slice(0, 8).padEnd(16));
-  // Thumbnails: 6 bytes x 38 rows, a frame on the edge.
+  // Thumbnails: 6 bytes x 38 rows, first and last rows blank, a frame inside them.
   for (let k = 0; k <= pes.nColors; k++) {
     const th = pes.thumbs.subarray(k * 228, (k + 1) * 228);
-    assert.deepEqual([...th.subarray(0, 6)], [255, 255, 255, 255, 255, 255], "top frame row");
-    assert.deepEqual([...th.subarray(222, 228)], [255, 255, 255, 255, 255, 255], "bottom frame row");
+    assert.deepEqual([...th.subarray(0, 6)], [0, 0, 0, 0, 0, 0], "blank top row");
+    assert.deepEqual([...th.subarray(6, 12)], [255, 255, 255, 255, 255, 255], "top frame row");
+    assert.deepEqual([...th.subarray(216, 222)], [255, 255, 255, 255, 255, 255], "bottom frame row");
+    assert.deepEqual([...th.subarray(222, 228)], [0, 0, 0, 0, 0, 0], "blank bottom row");
   }
   return { dst, exp, jef, pes, trims };
 }
@@ -467,4 +471,57 @@ test("PES v6: the header thread table holds each stop's exact RGB, the blocks ho
   for (let k = 0; k < n; k++) { s8(); assert.deepEqual([buf[i], buf[i + 1], buf[i + 2]], rgbs[k]); i += 4; assert.equal(i32(buf, i), 0xa); i += 4; s8(); s8(); s8(); }
   const tail = [...buf.subarray(buf.length - 2 - 9, buf.length - 2)];
   assert.deepEqual(tail, rgbs.flatMap(([r, g, b]) => [b, g, r]), "RGB addendum");
+});
+
+// The PES side as PC software reads it: the header thread table and the
+// CSewSeg blocks with the thread each one names.
+function readPESTable(buf) {
+  let i = 12;
+  const s8 = () => { const n = buf[i++]; const t = latin1(buf.subarray(i, i + n)); i += n; return t; };
+  const u16 = () => { const v = buf[i] | (buf[i + 1] << 8); i += 2; return v; };
+  i += 4; for (let k = 0; k < 5; k++) s8(); i += 36 + 1 + 24 + 6;
+  const threads = [];
+  for (let n = u16(), k = 0; k < n; k++) { s8(); threads.push("#" + [buf[i], buf[i + 1], buf[i + 2]].map((v) => v.toString(16).padStart(2, "0")).join("")); i += 8; s8(); s8(); s8(); }
+  const blocks = [];
+  if (u16() === 1) {
+    i += 4; const a = u16(); i += a + 16 + 24 + 10 + 8;
+    const nBlocks = u16(); i += 4; const b = u16(); i += b;
+    for (let k = 0; k < nBlocks; k++) {
+      if (k) assert.equal(u16(), 0x8003, "section separator");
+      const flag = u16(), color = u16(), n = u16();
+      i += 4 * n;
+      blocks.push({ flag, color, n });
+    }
+  }
+  const pec = i32(buf, 8), nc = buf[pec + 48] + 1;
+  return { threads, blocks, palette: [...buf.subarray(pec + 49, pec + 49 + nc)] };
+}
+
+test("PES: repeated threads and look-alike colors keep every color on its own shapes", () => {
+  // Cream, navy, cream again, a second navy that the Brother chart also
+  // calls Peacock Blue, orange, navy again: the stops a layered badge makes.
+  const rgbs = [[242, 238, 227], [31, 58, 95], [242, 238, 227], [35, 70, 95], [232, 163, 61], [31, 58, 95]];
+  const hx = (rgb) => "#" + rgb.map((v) => v.toString(16).padStart(2, "0")).join("");
+  const ops = [];
+  rgbs.forEach((_, ci) => { if (ci) { const L = ops.at(-1); ops.push([CMD.TRIM, L[1], L[2], ci - 1], [CMD.COLOR, L[1], L[2], ci]); } ops.push([CMD.JUMP, ci * 12, 0, ci]); for (let k = 0; k < 8; k++) ops.push([CMD.STITCH, ci * 12 + (k % 2) * 6, k * 0.6, ci]); });
+  const d = finish(ops, rgbs.map((rgb) => ({ rgb, hex: hx(rgb) })));
+  const buf = writePES(d, { label: "layers" });
+  const t = readPESTable(buf);
+  // PES table: each distinct thread once, in sewing order.
+  assert.deepEqual(t.threads, ["#f2eee3", "#1f3a5f", "#23465f", "#e8a33d"]);
+  // Each stitch block names the thread of its stop.
+  const stitchBlocks = t.blocks.filter((b) => b.flag === 0);
+  assert.deepEqual(stitchBlocks.map((b) => t.threads[b.color]), rgbs.map(hx));
+  // PEC list: one entry per stop, one number per thread.
+  assert.equal(t.palette.length, 6);
+  assert.equal(new Set(t.palette).size, 4);
+  // How Embrilliance, PE-Design and pyembroidery match the two lists: each
+  // new PEC number takes the next PES thread.
+  const seen = new Map(), next = [...t.threads];
+  const sewn = t.palette.map((p) => { if (!seen.has(p)) seen.set(p, next.shift()); return seen.get(p); });
+  assert.deepEqual(sewn, rgbs.map(hx), "every stop sews its own color");
+  // Read 1:1 instead (PES table entry k for stop k), only valid when nothing repeats: not used here.
+  assert.ok(t.threads.length < t.palette.length);
+  // The end marker is FF 00, so the stitches stop where they should.
+  decodePES(buf, { colorsExpected: 6 });
 });

@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { digitize, finish, CMD, FABRICS, DEFAULTS } from "../stitch/engine.js";
-import { writeDST, writePES, writeJEF, writeEXP, zip, crc32, nearestThread, PEC_THREADS } from "../stitch/formats.js";
+import { writeDST, writePES, writeJEF, writeEXP, zip, crc32, nearestThread, pesThreads, PEC_THREADS } from "../stitch/formats.js";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
@@ -322,7 +322,7 @@ test("PES: version 6 header, PEC palette, stitch block and thumbnails", () => {
   const buf = writePES(design, { label: "TEST" });
   const r = readPES(buf);
   assert.equal(r.nColors, 3);
-  assert.deepEqual(r.colors, design.colors.map((c) => nearestThread(c.rgb, PEC_THREADS).index));
+  assert.deepEqual(r.colors, pesThreads(design.colors).pec);
   assert.equal(r.changes, 2);
   assert.equal(r.thumbAt, r.end, "thumbnail offset points just past the stitches");
   assert.equal(buf.length, r.end + 228 * (r.nColors + 1) + 130 + 0x93 * r.nColors, "one 48x38 thumbnail plus one per color, then the v6 RGB addendum");
