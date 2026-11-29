@@ -269,11 +269,23 @@ export function zip(files) {
 }
 
 // Thread list for the operator, in sewing order.
-export function colorSheet(design, name) {
+export function colorSheet(design, name, material) {
   const lines = [`${name}`, `Size: ${design.widthMM} x ${design.heightMM} mm`, `Stitches: ${design.stats.stitches}   Colors: ${design.colors.length}   Trims: ${design.stats.trims}`, `Estimated sewing time: ${Math.round(design.stats.minutes)} min`, "", "Sewing order:"];
   design.colors.forEach((c, i) => {
     const b = nearestThread(c.rgb, PEC_THREADS), j = nearestThread(c.rgb, JEF_THREADS);
     lines.push(`${i + 1}. ${c.hex.toUpperCase()}  ${c.stitches} stitches  ~${(c.threadMM / 1000).toFixed(1)} m  (Brother: ${b.name}; Janome: ${j.name})`);
   });
+  lines.push("", "Before you sew:");
+  if (material) lines.push(`- ${material.label}: ${material.tip}`);
+  lines.push(
+    "- Sew a test on a scrap of the same fabric and stabilizer first.",
+    "- Hoop drum-tight (or float on hooped stabilizer); start from the design center.",
+    "- Use the smallest sharp needle for the thread (75/11 for 40 wt).",
+    "If something goes wrong:",
+    "- Thread loops on the back: the TOP thread has no tension or missed the take-up lever.",
+    "- Bobbin thread showing on top: bobbin tension too loose or bobbin not in its tension spring.",
+    "- Gaps between colors: hoop tighter, more stabilizer, or a firmer material setting.",
+    "- Machine-gun sound: the hoop is bouncing; check how it is mounted and use a sharp needle.",
+  );
   return new TextEncoder().encode(lines.join("\r\n") + "\r\n");
 }

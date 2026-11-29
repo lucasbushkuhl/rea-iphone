@@ -12,7 +12,9 @@ const store = {
 
 const NUMERIC = ["fillSpacing", "fillStitch", "satinSpacing", "satinMaxWidth", "pullComp", "underlap", "nestMax", "trimJumps", "minArea"];
 const PRESET_KEYS = ["fillSpacing", "fillStitch", "satinSpacing", "pullComp", "nestMax"];
-const CHECKS = ["removeBg", "removeHoles", "underlay", "ties", "blend", "patch", "cutLine"];
+const CHECKS = ["removeBg", "removeHoles", "underlay", "ties", "blend", "patch", "cutLine", "baste"];
+// Sewing fields (mm) of common hoops.
+const HOOPS = [["4 × 4 in (100 × 100)", 100, 100], ["5 × 7 in (130 × 180)", 130, 180], ["6 × 10 in (160 × 260)", 160, 260], ["8 × 8 in (200 × 200)", 200, 200], ["8 × 12 in (200 × 300)", 200, 300], ["Cap (60 × 130)", 130, 60], ["Jacket back (360 × 350)", 360, 350]];
 const FABRIC_COLORS = [["White", "#f7f7f4"], ["Heather gray", "#b9bcc2"], ["Black", "#1b1c1f"], ["Navy", "#1f2a44"], ["Red", "#a8212c"], ["Khaki", "#c8b48a"], ["Forest", "#2f4a36"]];
 
 const state = {
@@ -57,6 +59,7 @@ function options() {
   o.cutLine = $("cutLine").checked;
   o.patchColor = hexToRgb($("patchColor").value);
   o.knockdownColor = hexToRgb(state.fabric);
+  o.baste = $("baste").checked;
   return o;
 }
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -134,6 +137,9 @@ for (const s of SAMPLES) {
 // ---------- settings ----------
 for (let n = 1; n <= 15; n++) $("colors").append(new Option(`${n} color${n > 1 ? "s" : ""}`, n));
 for (const [k, m] of Object.entries(MATERIALS)) $("material").append(new Option(m.label, k));
+HOOPS.forEach(([n], i) => $("hoop").append(new Option(n, i)));
+$("hoop").value = store.get("hoop", 1);
+$("hoop").onchange = () => { store.set("hoop", +$("hoop").value); if (state.design) updateAll(); };
 function applyMaterial() {
   const m = MATERIALS[$("material").value];
   for (const k of PRESET_KEYS) $(k).value = m[k];
@@ -218,6 +224,17 @@ function updateAll() {
     ["Sewing time", h ? `${h} h ${m} min` : `~${Math.max(1, m)} min`],
   ];
   $("stats").replaceChildren(...stats.map(([k, v]) => { const e = document.createElement("div"); e.className = "stat"; e.innerHTML = `<div class="k"></div><div class="v"></div>`; e.children[0].textContent = k; e.children[1].textContent = v; return e; }));
+  // Checks: hoop fit, density compared with professional files, stop limits.
+  const [hn, hw, hh] = HOOPS[+$("hoop").value] ?? HOOPS[1];
+  const w = d.widthMM, hgt = d.heightMM, warn = [];
+  if (!((w <= hw && hgt <= hh) || (w <= hh && hgt <= hw))) warn.push(`Too big for the ${hn} hoop (${Math.round(w)} × ${Math.round(hgt)} mm). Reduce the width or choose a larger hoop.`);
+  else if (!(w <= hw && hgt <= hh)) warn.push(`Fits the ${hn} hoop only rotated 90°: rotate the design on the machine.`);
+  const area = Math.max(1, w * hgt);
+  if (st.overDenseMM2 / area > 0.2 || st.maxLayers > 20) warn.push("Heavier than professional files in places (thread stacking). Consider the knit or woven material setting, or a larger size.");
+  if (st.stops > 127) warn.push(`${st.stops} stops: more than Brother machines accept (127). Use fewer colors.`);
+  else if (st.stops > 100) warn.push(`${st.stops} stops: older Brother machines accept up to 100.`);
+  $("warnings").hidden = !warn.length;
+  $("warnings").replaceChildren(...warn.map((t) => { const li = document.createElement("li"); li.textContent = t; return li; }));
   renderThreads();
   noteHeight();
   $("sim").value = 1000;
@@ -236,7 +253,7 @@ function renderThreads() {
     const b = nearestThread(hexToRgb(cols[i]), PEC_THREADS), j = nearestThread(hexToRgb(cols[i]), JEF_THREADS);
     t.innerHTML = `<span class="mono"></span><small></small>`;
     t.children[0].textContent = cols[i].toUpperCase();
-    const KIND = { placement: "Guide line: machine stops, place the twill", tackdown: "Tack-down and satin border", knockdown: "Knockdown (fabric color)", cutline: "Cutting line" };
+    const KIND = { placement: "Guide line: machine stops, place the twill", tackdown: "Tack-down and satin border", knockdown: "Knockdown (fabric color)", cutline: "Cutting line", baste: "Basting box: remove after sewing" };
     t.children[1].textContent = (KIND[c.kind] ? KIND[c.kind] + " · " : "") + `Brother ${b.name} · Janome ${j.name}`;
     const s = document.createElement("span"); s.className = "muted mono"; s.style.fontSize = "12.5px"; s.textContent = c.stitches.toLocaleString();
     inp.oninput = () => { state.threadOverride[c.thread] = inp.value; for (const other of $("threads").querySelectorAll(`input[data-thread="${c.thread}"]`)) other.value = inp.value; t.children[0].textContent = inp.value.toUpperCase(); const nb = nearestThread(hexToRgb(inp.value), PEC_THREADS), nj = nearestThread(hexToRgb(inp.value), JEF_THREADS); t.children[1].textContent = `Brother ${nb.name} · Janome ${nj.name}`; draw(); };
@@ -252,7 +269,8 @@ function files() {
     pes: { name: base + ".pes", data: writePES(d, { label }) },
     jef: { name: base + ".jef", data: writeJEF(d) },
     exp: { name: base + ".exp", data: writeEXP(d, { trimJumps: +$("trimJumps").value || 3 }) },
-    txt: { name: base + "_threads.txt", data: colorSheet(d, label) },
+    txt: { name: base + "_threads.txt", data: colorSheet(d, label, MATERIALS[$("material").value]) },
+    json: { name: base + "_project.json", data: new TextEncoder().encode(JSON.stringify({ app: "Threadmark", name: label, created: new Date().toISOString(), settings: options(), threads: d.colors.map((c) => ({ hex: c.hex, kind: c.kind, stitches: c.stitches })), stats: d.stats }, null, 2)) },
   };
 }
 function save(name, data, type = "application/octet-stream") {

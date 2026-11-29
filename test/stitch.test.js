@@ -156,6 +156,22 @@ test("patches and pile fabrics: guide line, tack-down and border first, cutting 
   assert.equal(pes[pec + 48] + 1, d.colors.length);
 });
 
+test("manual rules: return to origin, no short stitches, basting box, density check", () => {
+  const d = digitize(layeredImage(), { widthMM: 80, baste: true });
+  const ops = d.ops;
+  assert.deepEqual(ops.at(-1).slice(0, 3), [CMD.END, 0, 0]);
+  assert.deepEqual(ops.at(-2).slice(0, 3), [CMD.JUMP, 0, 0], "ends with a jump back to the design center");
+  assert.equal(d.colors[0].kind, "baste");
+  let prev = null, short = 0;
+  for (let i = 0; i < ops.length; i++) {
+    const [cmd, x, y] = ops[i];
+    if (cmd === CMD.STITCH && prev && ops[i + 1]?.[0] === CMD.STITCH && Math.hypot(x - prev[0], y - prev[1]) < 0.3) short++;
+    if (cmd === CMD.STITCH || cmd === CMD.JUMP) prev = [x, y];
+  }
+  assert.equal(short, 0, "no stitches under 0.3 mm inside a run of stitches");
+  assert.ok(d.stats.maxLayers > 1 && Number.isFinite(d.stats.overDenseMM2));
+});
+
 // Positions the encoder should produce: absolute 0.1 mm, needle moves only.
 function expected(d, yUp) {
   const pts = [];
@@ -333,7 +349,7 @@ test("app: builds, digitizes a sample in a worker, downloads all formats", { ski
       const [dl] = await Promise.all([page.waitForEvent("download"), page.click("#dlAll")]);
       assert.equal(dl.suggestedFilename(), "script_embroidery.zip");
       const z = readFileSync(await dl.path());
-      for (const ext of [".dst", ".pes", ".jef", ".exp", "_threads.txt"]) assert.ok(z.includes(Buffer.from("script" + ext)), ext);
+      for (const ext of [".dst", ".pes", ".jef", ".exp", "_threads.txt", "_project.json"]) assert.ok(z.includes(Buffer.from("script" + ext)), ext);
       assert.deepEqual(errors, []);
       await ctx.close();
     }

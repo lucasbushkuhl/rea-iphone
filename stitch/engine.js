@@ -53,6 +53,8 @@ export const DEFAULTS = Object.freeze({
   minArea: 0.8,            // mm²: smaller specks are absorbed by their neighbors
   centerOut: false,        // caps: sew from the center outward
   bean: false,             // line art as bean (triple) stitch
+  baste: false,            // a long-stitch box around the design, sewn first
+  returnToOrigin: true,    // end at the design center, as professional files do
   knockdown: false,        // pile fabrics: a light lattice under the whole design, 2 mm past its edge
   knockdownColor: null,    // [r,g,b] thread for the knockdown (usually the fabric color)
   patch: false,            // patch: placement line first, satin border last
@@ -749,6 +751,7 @@ function sewChains(plan, chains, scan, kind) {
     const segs = kind === "fill" ? chain.filter((s) => Math.abs(s.ub - s.ua) >= minRun) : chain;
     if (!segs.length) continue;
     const first = segs[0];
+    const pens = []; // satin needle points, for short stitching
     plan.moveTo(plan.mm(scan.toXY(first.ua, first.v)), plan.mm(scan.toXY(first.ub, first.v)));
     segs.forEach((seg, k) => {
       let { ua, ub } = seg;
@@ -758,12 +761,19 @@ function sewChains(plan, chains, scan, kind) {
         // Narrow strokes are widened to the minimum a needle can form.
         const len = Math.abs(ub - ua);
         if (len < minSatin) { const g = ((minSatin - len) / 2) * dir; ua -= g; ub += g; }
+        // Short stitching: on the inside of a tight turn the needle points
+        // crowd together; a stroke that would land too close to the point
+        // two strokes back (same side) stops short of the edge instead.
+        const endP = plan.mm(scan.toXY(ub, v));
+        const back = pens.length >= 2 ? pens[pens.length - 2] : null;
+        if (back && Math.hypot(endP[0] - back[0], endP[1] - back[1]) < o.satinSpacing * 0.45) ub = ua + (ub - ua) * 0.62;
         // Needle only at the two edges: consecutive strokes zigzag across.
-        if (k === 0) plan.stitch(plan.mm(scan.toXY(ua, v)));
+        if (k === 0) { const s0 = plan.mm(scan.toXY(ua, v)); plan.stitch(s0); pens.push(s0); }
         const n = Math.max(1, Math.ceil(Math.abs(ub - ua) / (o.satinMaxStitch / cell)));
         const off = row % 2 ? 0.5 : 0; // split strokes stagger their split points
         for (let i = 1; i < n; i++) plan.stitch(plan.mm(scan.toXY(ua + ((ub - ua) * (i - off)) / n, v)));
-        plan.stitch(plan.mm(scan.toXY(ub, v)));
+        const e = plan.mm(scan.toXY(ub, v));
+        plan.stitch(e); pens.push(e);
         return;
       }
       plan.stitch(plan.mm(scan.toXY(ua, v)));
@@ -1202,6 +1212,19 @@ export function digitize(image, options = {}) {
   const stops = [];
   const newStop = (rgb, thread, kind = "design") => { plan.changeColor(stops.length); stops.push({ rgb, hex: hex(rgb), thread, kind, opsFrom: plan.ops.length }); };
 
+  // Basting box: a long-stitch box 5 mm outside the design, sewn first, to
+  // hold fabric and topping to the stabilizer (removed after sewing).
+  if (o.baste) {
+    let x0 = gw, y0 = gh, x1 = 0, y1 = 0;
+    for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++) if (ids[y * gw + x] >= 0) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+    const m = 5 / cell;
+    const box = [[x0 - m, y0 - m], [x1 + m, y0 - m], [x1 + m, y1 + m], [x0 - m, y1 + m], [x0 - m, y0 - m]].map((p) => plan.mm(p));
+    newStop(o.basteColor ?? [230, 230, 230], "baste", "baste");
+    plan.ownArea = null;
+    plan.moveTo(box[0], box[1]);
+    for (const q of box.slice(1)) plan.runTo(q, 5);
+  }
+
   // Pile fabrics: knockdown lattice first, in the fabric's color.
   const designPx = new Uint8Array(gw * gh);
   for (let i = 0; i < gw * gh; i++) designPx[i] = ids[i] >= 0 ? 1 : 0;
@@ -1300,6 +1323,9 @@ export function digitize(image, options = {}) {
       }
     }
     if (o.underlay) {
+      // Edge run first (even coverage at the edges, as a crayon works the
+      // outline), then the crossing tatami lattice.
+      edgeRun(c, ids, dist, 0.6, 2.5);
       const sc = scanRows(inComp(c.id, 0.6 / cell), { x0: c.x0, y0: c.y0, x1: c.x1, y1: c.y1 }, angle + Math.PI / 2, o.underlaySpacing / cell);
       sewChains(plan, chainRuns(sc.rows, penPx(), sc.toXY, 4 / cell), sc, "underlay");
     }
@@ -1310,20 +1336,25 @@ export function digitize(image, options = {}) {
   }
 
   // Satin, section by section, each following the local stroke direction.
-  function sewSatinShape(c, ids_, dist_, underlay) {
-    // Edge-run underlay (Embrilliance/Wilcom standard for satins 2.5 mm and
-    // wider): a running stitch just inside each edge, inset ~0.8 mm, that
-    // binds the stabilizer and lifts the satin's edges.
-    if (underlay && c.widthMM >= 2.5) {
-      const inset = Math.min(0.8, c.widthMM * 0.2) / cell;
-      const ring = new Int32Array(gw * gh).fill(-1);
-      let n = 0;
-      for (let y = c.y0; y <= c.y1; y++) for (let x = c.x0; x <= c.x1; x++) {
-        const i = y * gw + x;
-        if (ids_[i] === c.id && dist_[i] >= inset && dist_[i] < inset + 1.5) { ring[i] = 0; n++; }
-      }
-      if (n > 10) sewRun(plan, closeLoop(skeletonPath({ id: 0, x0: c.x0, y0: c.y0, x1: c.x1, y1: c.y1 }, ring, gw, penPx())), 2.0);
+  // A running stitch just inside a shape's edge (edge-run underlay).
+  function edgeRun(c, ids_, dist_, insetMM, stepMM) {
+    const inset = insetMM / cell;
+    const ring = new Int32Array(gw * gh).fill(-1);
+    let n = 0;
+    for (let y = c.y0; y <= c.y1; y++) for (let x = c.x0; x <= c.x1; x++) {
+      const i = y * gw + x;
+      if (ids_[i] === c.id && dist_[i] >= inset && dist_[i] < inset + 1.5) { ring[i] = 0; n++; }
     }
+    if (n > 10) sewRun(plan, closeLoop(skeletonPath({ id: 0, x0: c.x0, y0: c.y0, x1: c.x1, y1: c.y1 }, ring, gw, penPx())), stepMM);
+  }
+
+  function sewSatinShape(c, ids_, dist_, underlay) {
+    // Satin underlay by width (Embrilliance/Wilcom practice): a center run
+    // under narrow columns; edge runs (inset ~0.8 mm) plus zigzag under
+    // wider ones. Both bind the stabilizer against the satin's pull and lift
+    // its edges out of the fabric.
+    if (underlay && c.widthMM >= 2.5) edgeRun(c, ids_, dist_, Math.min(0.8, c.widthMM * 0.2), 2.0);
+    else if (underlay && c.widthMM >= 1.2) sewRun(plan, skeletonPath(c, ids_, gw, penPx()), 2.0);
     const S = satinSections(c, ids_, dist_, gw, cell);
     const left = new Set(Array.from({ length: S.count }, (_, i) => i));
     const secBox = Array.from({ length: S.count }, () => ({ x0: Infinity, y0: Infinity, x1: -1, y1: -1 }));
@@ -1344,8 +1375,10 @@ export function digitize(image, options = {}) {
       left.delete(k);
       const across = S.angles[k];
       // Satin spacing is measured between needle points on the same side,
-      // so strokes are half that apart.
-      const sp = o.satinSpacing / 2 / cell;
+      // so strokes are half that apart. Narrow columns look denser than they
+      // are, so their spacing opens up a little (up to +30% at 1 mm).
+      const narrow = c.widthMM < 2 ? 1 + 0.3 * Math.min(1, 2 - c.widthMM) : 1;
+      const sp = (o.satinSpacing * narrow) / 2 / cell;
       if (underlay && c.widthMM >= 1.6) {
         const usc = scanRows(inSec(k, 0.45 / cell), secBox[k], across, 1 / cell);
         sewChains(plan, chainRuns(usc.rows, penPx(), usc.toXY, 4 / cell), usc, "satin");
@@ -1361,6 +1394,12 @@ export function digitize(image, options = {}) {
   for (const op of plan.ops) { if (op[1] < minX) minX = op[1]; if (op[1] > maxX) maxX = op[1]; if (op[2] < minY) minY = op[2]; if (op[2] > maxY) maxY = op[2]; }
   const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
   const ops = plan.ops.map(([cmd, x, y, ci]) => [cmd, round1(x - cx), round1(y - cy), ci]);
+  if (o.returnToOrigin) {
+    // Professional files end where they began (worksheets show End X/Y 0).
+    const end = ops.pop();
+    const last = ops[ops.length - 1];
+    ops.push([CMD.TRIM, last[1], last[2], last[3]], [CMD.JUMP, 0, 0, last[3]], [CMD.END, 0, 0, end[3]]);
+  }
   const design = finish(ops, stops.map(({ rgb, thread, kind }) => ({ rgb, hex: hex(rgb), thread, kind })));
   design.stats.branches = plan.branches ?? 0;
   design.source = { crop, widthMM, heightMM, offsetX: -cx, offsetY: -cy };
@@ -1373,10 +1412,17 @@ function hasTransparency(img) { for (let i = 3; i < img.data.length; i += 4) if 
 
 // Drops zero-length stitches and computes stats.
 export function finish(ops, colors) {
+  // Short-stitch filter: stitches under 0.3 mm make too many holes and bunch
+  // the fabric; drop them, except the last before a trim/jump/stop.
   const out = [];
   let px = null, py = null;
-  for (const op of ops) {
-    if (op[0] === CMD.STITCH && px !== null && op[1] === px && op[2] === py) continue;
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i];
+    if (op[0] === CMD.STITCH && px !== null) {
+      const d = Math.hypot(op[1] - px, op[2] - py);
+      if (d === 0) continue;
+      if (d < 0.3 && ops[i + 1]?.[0] === CMD.STITCH) continue;
+    }
     out.push(op);
     if (op[0] === CMD.STITCH || op[0] === CMD.JUMP) { px = op[1]; py = op[2]; }
   }
@@ -1400,10 +1446,35 @@ export function finish(ops, colors) {
   // ~30 s per thread change on a single-needle machine.
   const minutes = stitches / 650 + (trims * 6) / 60 + (colorChanges * 30) / 60;
   colors.forEach((c, i) => Object.assign(c, perColor[i]));
+  const density = threadLayers(out, minX, minY, maxX, maxY);
   return {
     ops: out, colors,
     bounds: { minX, minY, maxX, maxY },
     widthMM: round1(maxX - minX), heightMM: round1(maxY - minY),
-    stats: { stitches, trims, jumps, colorChanges, colors: threads, stops: colors.length, minutes, threadM: thread / 1000 },
+    stats: { stitches, trims, jumps, colorChanges, colors: threads, stops: colors.length, minutes, threadM: thread / 1000, ...density },
   };
+}
+
+// Thread layers: how many layers of 40 wt thread (about 0.4 mm wide) cover
+// each 0.5 mm cell. The Embrilliance density map warns at six layers or more
+// ("undoubtedly will produce poor embroidery results").
+export function threadLayers(ops, minX, minY, maxX, maxY) {
+  if (!Number.isFinite(minX)) return { maxLayers: 0, overDenseMM2: 0 };
+  const C = 0.5, W = Math.ceil((maxX - minX) / C) + 2, H = Math.ceil((maxY - minY) / C) + 2;
+  const grid = new Float32Array(W * H);
+  const per = (0.25 * 0.4) / (C * C); // each 0.25 mm sample of a 0.4 mm thread
+  let px = null, py = null;
+  for (const [cmd, x, y] of ops) {
+    if (cmd === CMD.STITCH && px !== null) {
+      const d = Math.hypot(x - px, y - py), n = Math.max(1, Math.round(d / 0.25));
+      for (let k = 0; k < n; k++) {
+        const sx = px + ((x - px) * (k + 0.5)) / n, sy = py + ((y - py) * (k + 0.5)) / n;
+        grid[Math.floor((sy - minY) / C + 1) * W + Math.floor((sx - minX) / C + 1)] += (per * d) / n / 0.25;
+      }
+    }
+    if (cmd === CMD.STITCH || cmd === CMD.JUMP) { px = x; py = y; }
+  }
+  let max = 0, over = 0;
+  for (const v of grid) { if (v > max) max = v; if (v >= 6) over++; }
+  return { maxLayers: Math.round(max * 10) / 10, overDenseMM2: over * C * C };
 }
