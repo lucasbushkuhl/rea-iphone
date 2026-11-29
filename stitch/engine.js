@@ -14,8 +14,9 @@
 //      structure tensor), so curves like rings and letters turn smoothly.
 //      Wider shapes get a tatami fill at the angle that needs the fewest
 //      sections.
-//   6. Underlay first (a crossing tatami lattice under fills, a zigzag under
-//      wider satins), then the top stitching, with pull compensation.
+//   6. Underlay first (a crossing tatami lattice under fills; an edge run
+//      and a zigzag under satins), then the top stitching, with pull
+//      compensation.
 //   7. Sewing order: colors largest first; within a color, nearest shape
 //      next. Short moves are nested as small run stitches; longer ones get
 //      a tie-off, a trim, a jump and a tie-in (the "tie/trim/tie" transit).
@@ -780,7 +781,11 @@ function sewChains(plan, chains, scan, kind) {
 }
 
 // A loop traced from a ring skeleton ends next to where it started: close it.
-function closeLoop(path) { return path.length > 2 ? [...path, path[0]] : path; }
+function closeLoop(path) {
+  if (path.length < 3) return path;
+  const a = path[0], b = path[path.length - 1];
+  return Math.hypot(a[0] - b[0], a[1] - b[1]) <= 2.5 ? [...path, a] : path;
+}
 
 // Zigzag along a path: needle points alternate `widthMM/2` either side,
 // advancing `stepMM` (a tack-down).
@@ -822,6 +827,9 @@ function sewRun(plan, path, stepMM, bean = false) {
     }
     if (acc >= stepMM || corner || i === pts.length - 1) {
       const from = plan.pen;
+      // Never a stitch longer than the step: subdivide long jumps in the path.
+      const segLen = from ? Math.hypot(b[0] - from[0], b[1] - from[1]) : 0;
+      if (segLen > stepMM * 1.5) { const k = Math.ceil(segLen / stepMM); for (let j = 1; j < k; j++) plan.stitch([from[0] + ((b[0] - from[0]) * j) / k, from[1] + ((b[1] - from[1]) * j) / k]); }
       plan.stitch(b);
       if (bean && from) { plan.stitch(from); plan.stitch(b); } // bean (triple) stitch: stands out on pile
       acc = 0;
@@ -1303,6 +1311,19 @@ export function digitize(image, options = {}) {
 
   // Satin, section by section, each following the local stroke direction.
   function sewSatinShape(c, ids_, dist_, underlay) {
+    // Edge-run underlay (Embrilliance/Wilcom standard for satins 2.5 mm and
+    // wider): a running stitch just inside each edge, inset ~0.8 mm, that
+    // binds the stabilizer and lifts the satin's edges.
+    if (underlay && c.widthMM >= 2.5) {
+      const inset = Math.min(0.8, c.widthMM * 0.2) / cell;
+      const ring = new Int32Array(gw * gh).fill(-1);
+      let n = 0;
+      for (let y = c.y0; y <= c.y1; y++) for (let x = c.x0; x <= c.x1; x++) {
+        const i = y * gw + x;
+        if (ids_[i] === c.id && dist_[i] >= inset && dist_[i] < inset + 1.5) { ring[i] = 0; n++; }
+      }
+      if (n > 10) sewRun(plan, closeLoop(skeletonPath({ id: 0, x0: c.x0, y0: c.y0, x1: c.x1, y1: c.y1 }, ring, gw, penPx())), 2.0);
+    }
     const S = satinSections(c, ids_, dist_, gw, cell);
     const left = new Set(Array.from({ length: S.count }, (_, i) => i));
     const secBox = Array.from({ length: S.count }, () => ({ x0: Infinity, y0: Infinity, x1: -1, y1: -1 }));
