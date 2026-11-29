@@ -781,10 +781,17 @@ function sewChains(plan, chains, scan, kind) {
         const back = pens.length >= 2 ? pens[pens.length - 2] : null;
         if (back && Math.hypot(endP[0] - back[0], endP[1] - back[1]) < o.satinSpacing * 0.45) ub = ua + (ub - ua) * 0.62;
         // Needle only at the two edges: consecutive strokes zigzag across.
-        if (k === 0) { const s0 = plan.mm(scan.toXY(ua, v)); plan.stitch(s0); pens.push(s0); }
+        // Where a chain steps to a run whose near end is offset (rows cutting
+        // a curve at a slant), going straight to the far edge would be a long
+        // diagonal float; the needle steps to this stroke's start first.
+        const e0 = plan.mm(scan.toXY(ub, v)), s0 = plan.mm(scan.toXY(ua, v));
+        if (k === 0 || Math.hypot(e0[0] - plan.pen[0], e0[1] - plan.pen[1]) > o.satinMaxStitch + 0.3) { plan.stitch(s0); if (k === 0) pens.push(s0); }
         const n = Math.max(1, Math.ceil(Math.abs(ub - ua) / (o.satinMaxStitch / cell)));
-        const off = row % 2 ? 0.5 : 0; // split strokes stagger their split points
-        for (let i = 1; i < n; i++) plan.stitch(plan.mm(scan.toXY(ua + ((ub - ua) * (i - off)) / n, v)));
+        // Split strokes stagger their split points: odd rows split at the
+        // midpoints between the even rows' points (n pieces, the outer two
+        // half length), so no piece is longer than the split length.
+        const off = n > 1 && row % 2 ? 0.5 : 0;
+        for (let i = 1; i < n + (off ? 1 : 0); i++) plan.stitch(plan.mm(scan.toXY(ua + ((ub - ua) * (i - off)) / n, v)));
         const e = plan.mm(scan.toXY(ub, v));
         plan.stitch(e); pens.push(e);
         return;
