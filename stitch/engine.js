@@ -49,6 +49,7 @@ export const DEFAULTS = Object.freeze({
   ties: true,
   tieLength: 0.7,          // mm per tie stitch
   nestMax: 3,              // mm: shorter moves between shapes are sewn, not trimmed
+  jumpMax: 2,              // mm: shorter moves over bare fabric are a plain jump, not a trim (Wilcom: connectors under ~3 mm don't show; many machines won't trim them)
   nestStitch: 1.5,         // mm per nested stitch
   branchMax: 35,           // mm: moves hidden under later stitching travel (as a run) instead of trimming
   minArea: 0.8,            // mm²: smaller specks are absorbed by their neighbors
@@ -94,9 +95,9 @@ export const FABRICS = Object.freeze({
     tip: "Softer, lighter stitching (0.45 mm rows, about half the stitches of production twill work). Medium cut-away or tear-away." },
   sweatshirt: { label: "Sweatshirt / hoodie", fillSpacing: 0.34, fillStitch: 3.5, satinSpacing: 0.45, pullComp: 0.35, underlaySpacing: 1.5, nestMax: 2, knockdown: false, centerOut: false, baste: true,
     tip: "Hooped fusible tear-away plus cut-away; lay the fabric on relaxed, never stretched. Water-soluble topping, basted down. 75/11 ballpoint." },
-  fleece: { label: "Polar fleece / minky (pile)", fillSpacing: 0.3, fillStitch: 3.5, satinSpacing: 0.45, pullComp: 0.4, underlaySpacing: 1.4, nestMax: 2, knockdown: true, centerOut: false, bean: true, baste: true,
+  fleece: { label: "Polar fleece / minky (pile)", fillSpacing: 0.3, fillStitch: 3.5, satinSpacing: 0.45, pullComp: 0.4, underlaySpacing: 1.4, nestMax: 2, jumpMax: 0, knockdown: true, centerOut: false, bean: true, baste: true,
     tip: "Cut-away plus water-soluble topping. Knockdown in the fabric color keeps the pile under the design." },
-  towel: { label: "Towel / terry / velvet (pile)", fillSpacing: 0.26, fillStitch: 3.5, satinSpacing: 0.42, pullComp: 0.4, underlaySpacing: 1.3, nestMax: 2, knockdown: true, centerOut: false, bean: true, baste: true,
+  towel: { label: "Towel / terry / velvet (pile)", fillSpacing: 0.26, fillStitch: 3.5, satinSpacing: 0.42, pullComp: 0.4, underlaySpacing: 1.3, nestMax: 2, jumpMax: 0, knockdown: true, centerOut: false, bean: true, baste: true,
     tip: "Tear-away or cut-away plus water-soluble topping. Knockdown stitches flatten the loops so outlines don't sink." },
   leather: { label: "Leather / vinyl", fillSpacing: 0.4, fillStitch: 4.0, satinSpacing: 0.5, pullComp: 0.1, underlaySpacing: 2.5, nestMax: 3, knockdown: false, centerOut: false,
     tip: "Every needle hole is permanent: lighter density, no hand trimming close to the stitching. Cut-away, 75/11 leather or sharp needle." },
@@ -1101,6 +1102,12 @@ class Plan {
       this.mode = "";
       return;
     }
+    if (d <= (this.o.jumpMax ?? 0)) {
+      // A connector this short reads as part of the lettering, and a trim
+      // there would leave two tails and two tie knots instead.
+      this.push(CMD.JUMP, p);
+      return;
+    }
     if (this.o.trace) (this.trimLog ??= []).push({ shape: this.tag, from: this.pen, to: p, d, entry: entering });
     this.tieOff();
     this.push(CMD.TRIM, this.pen);
@@ -1180,6 +1187,18 @@ function sewChains_(plan, chains, scan, kind) {
         const e = plan.mm(scan.toXY(ub, v));
         plan.stitch(e); pens.push(e);
         return;
+      }
+      // The turn onto a new row is shorter than the 0.3 mm the short-stitch
+      // filter keeps (rows are ~0.22 mm apart), so it would be dropped and
+      // the thread would cut diagonally to the row's first inner needle
+      // point, leaving a sliver of the edge bare on every other row. The
+      // row instead starts just far enough along that the turn is kept.
+      if (plan.pen && kind === "fill") {
+        const room = Math.abs(ub - ua) * 0.25;
+        for (let t = 0; t <= room; t += 0.05 / cell) {
+          const q = plan.mm(scan.toXY(ua + dir * t, v));
+          if (Math.hypot(q[0] - plan.pen[0], q[1] - plan.pen[1]) >= 0.32) { ua += dir * t; break; }
+        }
       }
       plan.stitch(plan.mm(scan.toXY(ua, v)));
       // Tatami: each row's needle points shift 3/8 of a stitch from the last
@@ -1546,7 +1565,7 @@ export function digitize(image, options = {}) {
   // Settings are clamped to sewable ranges; anything not a number falls back
   // to the material's or the default value (a cleared field must never hang
   // the digitizer or drop stitches).
-  const RANGES = { widthMM: [10, 400], fillSpacing: [0.15, 2], fillStitch: [1.5, 7], satinSpacing: [0.2, 2], satinMaxWidth: [0, 12], satinMaxStitch: [3, 10],
+  const RANGES = { widthMM: [10, 400], fillSpacing: [0.15, 2], fillStitch: [1.5, 7], satinSpacing: [0.2, 2], satinMaxWidth: [0, 12], satinMaxStitch: [3, 10], jumpMax: [0, 5],
     satinMinWidth: [0.5, 3], runMaxWidth: [0, 3], runStitch: [0.8, 5], underlaySpacing: [0.8, 6], underlayStitch: [1.5, 7], pullComp: [0, 1], underlap: [0, 3],
     layerUnder: [0, 400], needles: [0, 20], tieLength: [0.3, 1.5], nestMax: [0, 10], nestStitch: [0.8, 3], branchMax: [0, 100], minArea: [0.1, 50], patchMargin: [0.5, 15], patchBorder: [1.5, 10], colors: [0, 15] };
   for (const [k, [lo, hi]] of Object.entries(RANGES)) {
@@ -2119,7 +2138,10 @@ export function digitize(image, options = {}) {
     const narrow = widthMM < 2 ? 1 + 0.3 * Math.min(1, 2 - widthMM) : 1;
     const spPx = (o.satinSpacing * narrow) / 2 / cell;
     for (const P of paths) P.strokes = columnStrokes(P, g.nodes, c, ids_, dist_, gw, spPx);
-    const zig = underlay && widthMM >= 1.6, center = underlay && widthMM >= 1.2 && !zig;
+    // Underlay by width (professional small-text practice: a center run only
+    // under narrow columns, since zigzag or edge runs poke out at their
+    // edges; zigzag from 2 mm, edge runs from 2.5 mm).
+    const zig = underlay && widthMM >= 2, center = underlay && widthMM >= 1 && !zig;
     const minPx = minFor(widthMM), maxPx = o.satinMaxStitch / cell, shortPx = (o.satinSpacing * 0.45) / cell, pc = pcFor(widthMM);
     // Needle point on one side of a stroke: pull compensation and minimum width.
     const needle = (st, sideA) => {
@@ -2247,7 +2269,7 @@ export function digitize(image, options = {}) {
     // wider ones. Both bind the stabilizer against the satin's pull and lift
     // its edges out of the fabric.
     if (underlay && c.widthMM >= 2.5) edgeRun(c, ids_, dist_, Math.min(0.8, c.widthMM * 0.2), 2.0);
-    else if (underlay && c.widthMM >= 1.2) sewRun(plan, skeletonPath(c, ids_, gw, penPx()), 2.0, false, "underlay");
+    else if (underlay && c.widthMM >= 1) sewRun(plan, skeletonPath(c, ids_, gw, penPx()), 2.0, false, "underlay");
     const S = satinSections(c, ids_, dist_, gw, cell);
     const left = new Set(Array.from({ length: S.count }, (_, i) => i));
     const secBox = Array.from({ length: S.count }, () => ({ x0: Infinity, y0: Infinity, x1: -1, y1: -1 }));
@@ -2283,7 +2305,7 @@ export function digitize(image, options = {}) {
       const k = S.map[y * S.bw + x]; if (k < 0) continue;
       for (const j of [x + 1 < S.bw ? S.map[y * S.bw + x + 1] : -1, y + 1 < S.bh ? S.map[(y + 1) * S.bw + x] : -1]) if (j >= 0 && j !== k) { adj[k].set(j, (adj[k].get(j) ?? 0) + 1); adj[j].set(k, (adj[j].get(k) ?? 0) + 1); }
     }
-    const zigUnder = underlay && c.widthMM >= 1.6;
+    const zigUnder = underlay && c.widthMM >= 2;
     const under = (k) => { const usc = scanRows(inSec(k, 0.45 / cell), secBox[k], S.angles[k], 1 / cell); sewChains(plan, chainRuns(usc.rows, penPx(), usc.toXY, 4 / cell), usc, "satin", "underlay"); };
     const boxDist = (k) => { const p = penPx(), b = secBox[k]; return Math.hypot(Math.max(b.x0 - p[0], 0, p[0] - b.x1), Math.max(b.y0 - p[1], 0, p[1] - b.y1)); };
     const visit = (k) => {

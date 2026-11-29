@@ -204,7 +204,8 @@ export function checkDesign(design, image, options = {}) {
     } else if (cmd === CMD.JUMP) {
       if (pen && prevCmd !== CMD.TRIM && prevCmd !== CMD.COLOR && prevCmd !== CMD.JUMP) {
         const d = Math.hypot(x - pen[0], y - pen[1]);
-        if (d > 0.05) bad(`op ${i}: jump of ${d.toFixed(2)} mm without a trim (thread drags)`);
+        // Connectors up to 2 mm are left untrimmed, as professional files do.
+        if (d > 2.05) bad(`op ${i}: jump of ${d.toFixed(2)} mm without a trim (thread drags)`);
       }
       pen = [x, y];
     } else if (cmd === CMD.TRIM) {

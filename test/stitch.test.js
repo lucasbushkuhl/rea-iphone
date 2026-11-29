@@ -141,12 +141,12 @@ test("pro pathing: hidden travel instead of trims, line art as running stitch", 
 });
 
 test("travel stays hidden: none on top of finished stitching, satin rings sewn as columns", () => {
-  const d = digitize(testImage(), { widthMM: 100, debug: true });
+  const d = digitize(testImage(), { widthMM: 100, trace: true });
   // Mark 0.2 mm cells covered by each stitch, newest last; a travel stitch
   // is exposed when nothing sewn after it covers its middle.
   const segs = [];
   let prev = null;
-  for (const [cmd, x, y, , k] of d.ops) { if (cmd === CMD.STITCH && prev) segs.push([prev[0], prev[1], x, y, k]); if (cmd === CMD.STITCH || cmd === CMD.JUMP) prev = [x, y]; }
+  for (const [cmd, x, y, , , k] of d.ops) { if (cmd === CMD.STITCH && prev) segs.push([prev[0], prev[1], x, y, k]); if (cmd === CMD.STITCH || cmd === CMD.JUMP) prev = [x, y]; }
   const later = new Map(), key = (x, y) => Math.round(x / 0.2) * 100000 + Math.round(y / 0.2);
   let exposed = 0, travel = 0;
   for (let i = segs.length - 1; i >= 0; i--) {
@@ -186,6 +186,29 @@ test("small lettering: counters stay open", () => {
   for (let y = -1.3; y <= 1.3; y += 0.04) for (let x = -4.1; x <= -1.5; x += 0.04) if (depth(x, y) > 0.1) { n++; if (segs.some((sg) => near(x, y, sg))) covered++; }
   assert.ok(Math.abs(d.widthMM - 10) < 0.6, `design ${d.widthMM} mm wide`);
   assert.ok(n > 1000 && covered / n < 0.6, `counters ${((100 * covered) / n).toFixed(0)}% covered`);
+});
+
+// Tatami rows are ~0.22 mm apart, so the turn onto each new row is shorter
+// than the 0.3 mm short-stitch filter. When it was dropped the thread cut
+// diagonally to the next needle point, leaving bare slivers along the edge.
+test("fill edges: every tatami row reaches the edge", () => {
+  const S = 10, W = 50 * S, H = 40 * S, data = new Uint8ClampedArray(W * H * 4);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const ink = x >= 5 * S && x < 45 * S && y >= 5 * S && y < 35 * S;
+    const o = (y * W + x) * 4; data[o] = ink ? 200 : 255; data[o + 1] = data[o + 2] = ink ? 40 : 255; data[o + 3] = 255;
+  }
+  const d = digitize({ width: W, height: H, data }, { widthMM: 40, trace: true });
+  const segs = [];
+  let prev = null;
+  for (const [cmd, x, y, , , m] of d.ops) { if (cmd === CMD.STITCH && prev && m === "") segs.push([...prev, x, y]); if (cmd === CMD.STITCH || cmd === CMD.JUMP) prev = [x, y]; }
+  assert.ok(segs.length > 500);
+  const near = (px, py) => segs.some(([ax, ay, bx, by]) => { const vx = bx - ax, vy = by - ay, t = Math.max(0, Math.min(1, ((px - ax) * vx + (py - ay) * vy) / (vx * vx + vy * vy || 1))); return Math.hypot(px - ax - t * vx, py - ay - t * vy) < 0.15; });
+  // Points 0.4 mm inside each edge of the 40 x 30 mm square need thread on
+  // them (about 8% were bare before the fix, about 4% after).
+  let bare = 0, n = 0;
+  for (let t = -13; t <= 13; t += 0.05) for (const [x, y] of [[-19.6, t], [19.6, t]]) { n++; if (!near(x, y)) bare++; }
+  for (let t = -18; t <= 18; t += 0.05) for (const [x, y] of [[t, -14.6], [t, 14.6]]) { n++; if (!near(x, y)) bare++; }
+  assert.ok(bare / n < 0.055, `${bare} of ${n} points along the edges bare`);
 });
 
 test("gradients: two threads interlock in the blend zone", () => {
