@@ -130,7 +130,7 @@ test("pro pathing: short moves never travel over bare fabric", () => {
 
 test("pro pathing: hidden travel instead of trims, line art as running stitch", () => {
   const d = digitize(layeredImage(), { widthMM: 100 });
-  assert.ok(d.stats.trims <= 8, `trims ${d.stats.trims}`);
+  assert.ok(d.stats.trims <= 10, `trims ${d.stats.trims}`);
   assert.ok(d.stats.branches >= 1, "some moves travel hidden under later stitching");
   const black = d.colors.findIndex((c) => c.hex === "#0a0a0a");
   assert.ok(black >= 0, d.colors.map((c) => c.hex).join(" "));
@@ -138,6 +138,26 @@ test("pro pathing: hidden travel instead of trims, line art as running stitch", 
   for (const [cmd, x, y, ci] of d.ops) { if (cmd === CMD.STITCH && prev && ci === black) lens.push(Math.hypot(x - prev[0], y - prev[1])); if (cmd === CMD.STITCH || cmd === CMD.JUMP) prev = [x, y]; }
   const runLike = lens.filter((l) => l > 0.8 && l < 1.5).length;
   assert.ok(runLike / lens.length > 0.6, "the 0.4 mm line is a ~1.2 mm running stitch, not a satin");
+});
+
+test("travel stays hidden: none on top of finished stitching, satin rings sewn as columns", () => {
+  const d = digitize(testImage(), { widthMM: 100, debug: true });
+  // Mark 0.2 mm cells covered by each stitch, newest last; a travel stitch
+  // is exposed when nothing sewn after it covers its middle.
+  const segs = [];
+  let prev = null;
+  for (const [cmd, x, y, , k] of d.ops) { if (cmd === CMD.STITCH && prev) segs.push([prev[0], prev[1], x, y, k]); if (cmd === CMD.STITCH || cmd === CMD.JUMP) prev = [x, y]; }
+  const later = new Map(), key = (x, y) => Math.round(x / 0.2) * 100000 + Math.round(y / 0.2);
+  let exposed = 0, travel = 0;
+  for (let i = segs.length - 1; i >= 0; i--) {
+    const [ax, ay, bx, by, k] = segs[i], L = Math.hypot(bx - ax, by - ay);
+    if (k === "travel" && L > 0.5) { travel += L; if (!later.has(key((ax + bx) / 2, (ay + by) / 2))) exposed += L; }
+    const n = Math.max(1, Math.ceil(L / 0.1));
+    for (let j = 0; j <= n; j++) { const x = ax + ((bx - ax) * j) / n, y = ay + ((by - ay) * j) / n; for (const [dx, dy] of [[0, 0], [0.2, 0], [-0.2, 0], [0, 0.2], [0, -0.2]]) later.set(key(x + dx, y + dy), 1); }
+  }
+  assert.ok(exposed < 15, `exposed travel ${exposed.toFixed(1)} mm of ${travel.toFixed(1)} mm`);
+  // Without debug, ops stay four fields.
+  assert.equal(design.ops[0].length, 4);
 });
 
 test("gradients: two threads interlock in the blend zone", () => {

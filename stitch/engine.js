@@ -606,7 +606,15 @@ function chainRuns(rows, pen, toXY, maxConnect) {
   const all = rows.flat();
   let remaining = all.length;
   const overl = (a, b) => b.u0 <= a.u1 && b.u1 >= a.u0;
-  const free = (run, dr) => (byRow.get(run.row + dr) ?? []).filter((x) => !x.used && overl(run, x));
+  // The next row over; rows a blend gives to the other thread are skipped
+  // (stopping at a row already sewn), so graded rows still chain.
+  const free = (run, dr) => {
+    for (let k = 1; k <= 6; k++) {
+      const near = (byRow.get(run.row + dr * k) ?? []).filter((x) => overl(run, x));
+      if (near.length) return near.filter((x) => !x.used);
+    }
+    return [];
+  };
   const chains = [];
   while (remaining > 0) {
     let best = null, bd = Infinity, bestEnd = 0;
@@ -645,7 +653,7 @@ function chainRuns(rows, pen, toXY, maxConnect) {
 // Zhang-Suen thinning of a component, then one continuous path over the
 // skeleton (depth-first, doubling back along side branches, as a digitizer
 // runs a detail line over itself instead of trimming).
-function skeletonPath(comp, ids, w, start) {
+function thin(comp, ids, w) {
   const { x0, y0, x1, y1, id } = comp;
   const bw = x1 - x0 + 3, bh = y1 - y0 + 3;
   const im = new Uint8Array(bw * bh);
@@ -668,6 +676,12 @@ function skeletonPath(comp, ids, w, start) {
       if (del.length) changed = true;
     }
   }
+  return { im, bw, bh, ox: x0 - 1, oy: y0 - 1 };
+}
+
+function skeletonPath(comp, ids, w, start) {
+  const { im, bw } = thin(comp, ids, w);
+  const { x0, y0 } = comp;
   const pts = [];
   for (let i = 0; i < im.length; i++) if (im[i]) pts.push(i);
   if (!pts.length) return [];
@@ -692,7 +706,237 @@ function skeletonPath(comp, ids, w, start) {
   return path.slice(0, lastForward).map(toXY);
 }
 
+// ---------- column satin ----------
+// A stroke-like shape (lettering, outlines, rings, bands) is sewn as satin
+// columns along its centerline, as a digitizer draws them: the skeleton is
+// split into paths that run straight on through junctions, and each path
+// gets strokes square to it, from edge to edge, so curves turn smoothly
+// instead of in faceted steps.
+
+// Skeleton graph: nodes (line ends and junctions) and the branches between.
+function skeletonGraph(comp, ids, dist, w) {
+  const { im, bw, bh, ox, oy } = thin(comp, ids, w);
+  const OFF = [-bw - 1, -bw, -bw + 1, -1, 1, bw - 1, bw, bw + 1];
+  const nbrs = (i) => { const out = []; for (const o of OFF) if (im[i + o]) out.push(i + o); return out; };
+  const touch = (a, b) => Math.abs((a % bw) - (b % bw)) <= 1 && Math.abs(Math.floor(a / bw) - Math.floor(b / bw)) <= 1;
+  // Number of separate neighbor groups: 1 = line end, 2 = line, 3+ = junction.
+  const groups = (i) => {
+    const n = nbrs(i), g = n.map((_, k) => k);
+    const f = (k) => (g[k] === k ? k : (g[k] = f(g[k])));
+    for (let a = 0; a < n.length; a++) for (let b = a + 1; b < n.length; b++) if (touch(n[a], n[b])) g[f(a)] = f(b);
+    return new Set(n.map((_, k) => f(k))).size;
+  };
+  // Staircase pixels whose neighbors hang together anyway are removed, so
+  // line pixels have two neighbors.
+  for (let changed = true; changed;) {
+    changed = false;
+    for (let i = 0; i < im.length; i++) { if (!im[i]) continue; const n = nbrs(i).length; if (n >= 2 && n <= 4 && groups(i) === 1) { im[i] = 0; changed = true; } }
+  }
+  // Line pixels have two neighbors in two groups; anything else (ends,
+  // forks, a fork spread over a few pixels) is part of a node.
+  const deg = new Int8Array(im.length);
+  for (let i = 0; i < im.length; i++) if (im[i]) deg[i] = nbrs(i).length > 2 ? 3 : groups(i);
+  const node = new Int32Array(im.length).fill(-1), nodes = [];
+  const dAt = (i) => { const X = (i % bw) + ox, Y = Math.floor(i / bw) + oy; return X >= 0 && Y >= 0 && X < w ? dist[Y * w + X] : 1; };
+  for (let s = 0; s < im.length; s++) {
+    if (!im[s] || deg[s] === 2 || node[s] >= 0) continue;
+    const id = nodes.length, px = [s], st = [s];
+    node[s] = id;
+    while (st.length) { const i = st.pop(); for (const j of nbrs(i)) if (deg[j] !== 2 && node[j] < 0) { node[j] = id; px.push(j); st.push(j); } }
+    let sx = 0, sy = 0, r = 0;
+    for (const i of px) { sx += (i % bw) + 0.5; sy += Math.floor(i / bw) + 0.5; r = Math.max(r, dAt(i)); }
+    nodes.push({ id, px, x: sx / px.length + ox, y: sy / px.length + oy, r, deg: 0, paths: [] });
+  }
+  const xy = (i) => [(i % bw) + ox + 0.5, Math.floor(i / bw) + oy + 0.5];
+  const seen = new Uint8Array(im.length), branches = [];
+  const walk = (from, first, a) => {
+    const pts = [from, first];
+    let prev = from, cur = first;
+    if (node[first] >= 0) return { a, b: node[first], px: pts };
+    seen[first] = 1;
+    for (;;) {
+      const cand = nbrs(cur).filter((k) => k !== prev && (node[k] >= 0 ? node[k] !== a || pts.length > 3 : !seen[k]));
+      if (!cand.length) return null;
+      const end = cand.find((k) => node[k] >= 0);
+      if (end !== undefined) { pts.push(end); return { a, b: node[end], px: pts }; }
+      const [fx, fy] = xy(prev);
+      let nx = cand[0], nd = -1;
+      for (const k of cand) { const [x, y] = xy(k); const d = Math.hypot(x - fx, y - fy); if (d > nd) { nd = d; nx = k; } }
+      seen[nx] = 1; pts.push(nx); prev = cur; cur = nx;
+    }
+  };
+  const direct = new Set();
+  for (const N of nodes) for (const q of N.px) for (const j of nbrs(q)) {
+    if (node[j] === N.id) continue;
+    if (node[j] >= 0) { const k = Math.min(N.id, node[j]) + ":" + Math.max(N.id, node[j]); if (direct.has(k)) continue; direct.add(k); }
+    else if (seen[j]) continue;
+    const b = walk(q, j, N.id);
+    if (b) branches.push(b);
+  }
+  // Closed loops with no node (an O, a ring).
+  for (let s = 0; s < im.length; s++) {
+    if (!im[s] || seen[s] || node[s] >= 0) continue;
+    const pts = [s]; seen[s] = 1;
+    let prev = -1, cur = s;
+    for (;;) {
+      const cand = nbrs(cur).filter((k) => k !== prev && !seen[k] && node[k] < 0);
+      if (!cand.length) break;
+      prev = cur; cur = cand[0]; seen[cur] = 1; pts.push(cur);
+    }
+    if (pts.length > 4) branches.push({ a: -1, b: -1, px: pts, closed: true });
+  }
+  for (const b of branches) {
+    b.pts = b.px.map(xy);
+    b.len = 0; for (let k = 1; k < b.pts.length; k++) b.len += Math.hypot(b.pts[k][0] - b.pts[k - 1][0], b.pts[k][1] - b.pts[k - 1][1]);
+    b.live = true;
+    if (b.a >= 0) nodes[b.a].deg++;
+    if (b.b >= 0) nodes[b.b].deg++;
+  }
+  // Spurs: short branches from a junction to a line end (corners of thick
+  // strokes leave them) are pruned.
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const b of branches) {
+      if (!b.live || b.closed) continue;
+      for (const [end, other] of [[b.a, b.b], [b.b, b.a]]) {
+        if (nodes[end].deg !== 1 || nodes[other].deg < 3) continue;
+        if (b.len < nodes[other].r * 1.6 + 2) { b.live = false; nodes[end].deg--; nodes[other].deg--; changed = true; break; }
+      }
+    }
+  }
+  return { nodes, branches: branches.filter((b) => b.live) };
+}
+
+// Joins branches into paths that run on through junctions with the least
+// turn (a T's bar goes straight across; its stem is a path of its own).
+function columnPaths(g) {
+  const { nodes, branches } = g;
+  const atNode = nodes.map(() => []);
+  for (const b of branches) { if (b.a >= 0) atNode[b.a].push(b); if (b.b >= 0 && b.b !== b.a) atNode[b.b].push(b); }
+  // Unit direction leaving node n along branch b.
+  const leave = (b, n) => {
+    const P = b.a === n ? b.pts : b.pts.slice().reverse();
+    const k = Math.min(P.length - 1, Math.max(3, Math.round(nodes[n].r * 1.5)));
+    const dx = P[k][0] - P[0][0], dy = P[k][1] - P[0][1], L = Math.hypot(dx, dy) || 1;
+    return [dx / L, dy / L];
+  };
+  const used = new Set(), paths = [];
+  const order = branches.slice().sort((p, q) => q.len - p.len);
+  for (const b0 of order) {
+    if (used.has(b0)) continue;
+    used.add(b0);
+    let pts = b0.pts.slice(), a = b0.a, z = b0.b;
+    const passes = [];
+    if (!b0.closed) {
+      for (const fwd of [true, false]) {
+        for (;;) {
+          const n = fwd ? z : a;
+          if (n < 0) break;
+          const arrive = (() => { const P = fwd ? pts : pts.slice().reverse(); const k = Math.max(0, P.length - 1 - Math.max(3, Math.round(nodes[n].r * 1.5))); const dx = P[P.length - 1][0] - P[k][0], dy = P[P.length - 1][1] - P[k][1], L = Math.hypot(dx, dy) || 1; return [dx / L, dy / L]; })();
+          let best = null, bc = -2;
+          for (const c of atNode[n]) { if (used.has(c)) continue; const d = leave(c, n); const cos = d[0] * arrive[0] + d[1] * arrive[1]; if (cos > bc) { bc = cos; best = c; } }
+          if (!best || (nodes[n].deg > 2 && bc < Math.cos((55 * Math.PI) / 180))) break;
+          used.add(best);
+          const seg = best.a === n ? best.pts : best.pts.slice().reverse();
+          const far = best.a === n ? best.b : best.a;
+          if (fwd) { passes.push({ node: n, at: pts.length - 1 }); pts = pts.concat(seg.slice(1)); z = far; }
+          else { const add = seg.slice(1).reverse(); for (const p of passes) p.at += add.length; passes.push({ node: n, at: add.length }); pts = add.concat(pts); a = far; }
+          if (far === (fwd ? a : z) && far >= 0) break; // came round to the other end
+        }
+      }
+    }
+    const P = { pts, a, z, passes, closed: !!b0.closed || (a === z && a >= 0 && pts.length > 8 && Math.hypot(pts[0][0] - pts.at(-1)[0], pts[0][1] - pts.at(-1)[1]) < 3) };
+    paths.push(P);
+    for (const n of new Set([a, z, ...passes.map((p) => p.node)])) if (n >= 0) nodes[n].paths.push(P);
+  }
+  return paths;
+}
+
+// Strokes across a path: centerline smoothed and resampled, a normal at each
+// sample, both edges found by stepping out to the shape's boundary. Strokes
+// are kept `spPx` apart on whichever edge moves faster (the outside of a
+// curve), so the outside stays covered and the inside gets short stitches.
+function columnStrokes(P, nodes, comp, ids, dist, w, spPx) {
+  const id = comp.id;
+  const inside = (x, y) => { const xi = Math.floor(x), yi = Math.floor(y); return xi >= 0 && yi >= 0 && xi < w && ids[yi * w + xi] === id; };
+  const hwAt = (x, y) => { const xi = Math.floor(x), yi = Math.floor(y); return inside(x, y) ? dist[yi * w + xi] : 0.5; };
+  let pts = P.pts;
+  if (pts.length < 2) return [];
+  // Smooth: moving average over about the stroke's half width.
+  const n = pts.length;
+  const hwMed = (() => { const v = pts.map(([x, y]) => hwAt(x, y)).sort((p, q) => p - q); return v[v.length >> 1] || 1; })();
+  const win = Math.max(2, Math.min(10, Math.round(hwMed * 0.8)));
+  const sm = pts.map((_, i) => {
+    let k = win;
+    if (!P.closed) k = Math.min(k, i, n - 1 - i);
+    let sx = 0, sy = 0;
+    for (let j = -k; j <= k; j++) { const q = pts[P.closed ? (i + j + n) % n : i + j]; sx += q[0]; sy += q[1]; }
+    return [sx / (2 * k + 1), sy / (2 * k + 1)];
+  });
+  // Resample every half pixel, remembering where the junction passes fall.
+  const res = [], passAt = new Map();
+  const passIdx = new Map(P.passes.map((p) => [p.at, p.node]));
+  for (let i = 0; i < sm.length; i++) {
+    if (passIdx.has(i)) passAt.set(res.length, passIdx.get(i));
+    if (i === 0) { res.push(sm[0]); continue; }
+    const [ax, ay] = sm[i - 1], [bx, by] = sm[i], L = Math.hypot(bx - ax, by - ay), m = Math.max(1, Math.ceil(L / 0.5));
+    for (let k = 1; k <= m; k++) res.push([ax + ((bx - ax) * k) / m, ay + ((by - ay) * k) / m]);
+  }
+  if (P.closed) res.push(res[0]);
+  // Line ends: carry on along the end direction to the shape's end.
+  const endDir = (fromStart) => { const k = Math.min(res.length - 1, Math.max(4, Math.round(hwMed * 2))); const [p, q] = fromStart ? [res[k], res[0]] : [res[res.length - 1 - k], res[res.length - 1]]; const L = Math.hypot(q[0] - p[0], q[1] - p[1]) || 1; return [(q[0] - p[0]) / L, (q[1] - p[1]) / L]; };
+  const extend = (fromStart) => {
+    const [dx, dy] = endDir(fromStart), q = fromStart ? res[0] : res[res.length - 1], add = [];
+    for (let t = 0.5; t < hwMed * 3 + 3; t += 0.5) { const p = [q[0] + dx * t, q[1] + dy * t]; if (!inside(p[0], p[1])) break; add.push(p); }
+    return add;
+  };
+  const trimEnd = (nid, fromStart) => {
+    // A path that ends where another runs through stops just inside it.
+    if (nid < 0) return;
+    const N = nodes[nid];
+    if (!N.paths.some((Q) => Q !== P && Q.passes.some((p) => p.node === nid))) return;
+    const R = N.r * 0.8;
+    while (res.length > 2) { const p = fromStart ? res[0] : res[res.length - 1]; if (Math.hypot(p[0] - N.x, p[1] - N.y) >= R) break; if (fromStart) { res.shift(); const s = new Map(); for (const [k, v] of passAt) s.set(k - 1, v); passAt.clear(); for (const [k, v] of s) passAt.set(k, v); } else res.pop(); }
+  };
+  const freeA = !P.closed && (P.a < 0 || nodes[P.a].deg === 1), freeZ = !P.closed && (P.z < 0 || nodes[P.z].deg === 1);
+  if (!P.closed) {
+    if (freeA) { const add = extend(true).reverse(); res.unshift(...add); const s = new Map(); for (const [k, v] of passAt) s.set(k + add.length, v); passAt.clear(); for (const [k, v] of s) passAt.set(k, v); } else trimEnd(P.a, true);
+    if (freeZ) res.push(...extend(false)); else trimEnd(P.z, false);
+  }
+  // Toward a free end the strokes keep the direction they have 1.5 widths
+  // before it, so a rounded end is covered by parallel strokes (as a
+  // digitizer ends a column), not by a fan that piles up at one point.
+  const arc = [0];
+  for (let i = 1; i < res.length; i++) arc.push(arc[i - 1] + Math.hypot(res[i][0] - res[i - 1][0], res[i][1] - res[i - 1][1]));
+  const zone = hwMed * 1.5, total = arc[arc.length - 1];
+  const iA = freeA ? Math.max(0, arc.findIndex((v) => v >= Math.min(zone, total / 2))) : -1;
+  const iZ = freeZ ? Math.max(0, arc.findLastIndex((v) => v <= Math.max(total - zone, total / 2))) : -1;
+  // Normals and edges.
+  const N = res.length, span = Math.max(2, Math.round(hwMed * 1.2));
+  const strokes = [];
+  let last = null;
+  for (let i = 0; i < N; i++) {
+    const p = res[i];
+    if (passAt.has(i)) strokes.push({ pass: passAt.get(i) });
+    if (!inside(p[0], p[1])) continue;
+    const j = iA >= 0 && i < iA ? iA : iZ >= 0 && i > iZ ? iZ : i;
+    const i0 = P.closed ? (j - span + N - 1) % (N - 1) : Math.max(0, j - span), i1 = P.closed ? (j + span) % (N - 1) : Math.min(N - 1, j + span);
+    let tx = res[i1][0] - res[i0][0], ty = res[i1][1] - res[i0][1];
+    const L = Math.hypot(tx, ty); if (!L) continue;
+    tx /= L; ty /= L;
+    const nx = -ty, ny = tx, hw = hwAt(p[0], p[1]), lim = hw * 2.2 + 3;
+    const edge = (s) => { let t = 0; while (t < lim && inside(p[0] + s * nx * (t + 0.25), p[1] + s * ny * (t + 0.25))) t += 0.25; return [p[0] + s * nx * (t + 0.25), p[1] + s * ny * (t + 0.25)]; };
+    const A = edge(1), B = edge(-1);
+    if (!last || Math.max(Math.hypot(A[0] - last.A[0], A[1] - last.A[1]), Math.hypot(B[0] - last.B[0], B[1] - last.B[1])) >= spPx) {
+      last = { A, B, i };
+      strokes.push(last);
+    }
+  }
+  return strokes;
+}
+
 // ---------- the stitch list ----------
+const TOP = new Set(["fill", "satin", "run"]);
 class Plan {
   constructor(opts, cell) { this.o = opts; this.cell = cell; this.ops = []; this.pen = null; this.tied = false; this.cut = true; this.colorIndex = -1; this.route = null; this.tag = -1; this.mode = ""; this.laying = false; this.onLay = null; }
   mm(p) { return [p[0] * this.cell, p[1] * this.cell]; }
@@ -704,6 +948,14 @@ class Plan {
     // lands, so later travel knows which fabric is already covered.
     if (cmd === CMD.STITCH && this.laying && !this.mode && this.pen && this.onLay) this.onLay(this.pen, p);
     if (cmd !== CMD.TRIM && cmd !== CMD.COLOR) this.pen = p;
+  }
+  // Runs fn with the stitches marked as one kind: tie and travel moves,
+  // underlay, or top stitching (fill, satin, run), which is recorded as laid.
+  as(kind, fn) {
+    const m = this.mode, l = this.laying;
+    if (kind === "tie" || kind === "travel") this.mode = kind;
+    else { this.mode = ""; this.laying = kind !== "underlay"; }
+    try { return fn(); } finally { this.mode = m; this.laying = l; }
   }
   stitch(p) {
     if (this.pen && Math.hypot(p[0] - this.pen[0], p[1] - this.pen[1]) < 0.05) return;
@@ -769,7 +1021,10 @@ class Plan {
 }
 
 // Emits chains. kind: "fill" | "satin" | "underlay".
-function sewChains(plan, chains, scan, kind) {
+function sewChains(plan, chains, scan, kind, tag = kind) {
+  plan.as(tag, () => sewChains_(plan, chains, scan, kind));
+}
+function sewChains_(plan, chains, scan, kind) {
   const o = plan.o, cell = plan.cell;
   const L = (kind === "underlay" ? o.underlayStitch : o.fillStitch) / cell;
   const minGap = 0.8 / cell, minRun = 0.5 / cell, minSatin = o.satinMinWidth / cell;
@@ -864,8 +1119,11 @@ function sewZigzag(plan, path, stepMM, widthMM) {
 }
 
 // Resamples a pixel path to running stitches of `stepMM`, keeping corners.
-function sewRun(plan, path, stepMM, bean = false) {
+function sewRun(plan, path, stepMM, bean = false, tag = "run") {
   if (path.length < 2) return;
+  plan.as(tag, () => sewRun_(plan, path, stepMM, bean));
+}
+function sewRun_(plan, path, stepMM, bean) {
   const cell = plan.cell, pts = path.map((p) => plan.mm(p));
   plan.moveTo(pts[0], pts[1]);
   let acc = 0;
@@ -1463,16 +1721,138 @@ export function digitize(image, options = {}) {
       const i = y * gw + x;
       if (ids_[i] === c.id && dist_[i] >= inset && dist_[i] < inset + 1.5) { ring[i] = 0; n++; }
     }
-    if (n > 10) sewRun(plan, closeLoop(skeletonPath({ id: 0, x0: c.x0, y0: c.y0, x1: c.x1, y1: c.y1 }, ring, gw, penPx())), stepMM);
+    if (n > 10) sewRun(plan, closeLoop(skeletonPath({ id: 0, x0: c.x0, y0: c.y0, x1: c.x1, y1: c.y1 }, ring, gw, penPx())), stepMM, false, "underlay");
+  }
+
+  // Is the shape a stroke (long for its width)? Then its satin follows its
+  // centerline as columns.
+  function columnPlan(c, ids_, dist_) {
+    if (o.columns === false) return null;
+    const g = skeletonGraph(c, ids_, dist_, gw);
+    if (!g.branches.length) return null;
+    const paths = columnPaths(g);
+    let total = 0;
+    const hws = [];
+    for (const P of paths) for (let k = 0; k < P.pts.length; k++) {
+      const [x, y] = P.pts[k];
+      hws.push(dist_[Math.floor(y) * gw + Math.floor(x)] || 1);
+      if (k) total += Math.hypot(x - P.pts[k - 1][0], y - P.pts[k - 1][1]);
+    }
+    hws.sort((a, b) => a - b);
+    const hw = hws[hws.length >> 1];
+    if (total < 3.5 * 2 * hw) return null; // a blob, not a stroke
+    return { g, paths, widthMM: Math.max(cell, (2 * hw - 1) * cell) };
+  }
+
+  // Column satin: each path gets underlay out to its far end and satin back
+  // over it; paths branching off are sewn where the satin reaches them, so
+  // the needle never has to travel back over finished satin.
+  function sewColumns(c, ids_, dist_, underlay, col) {
+    const { g, paths, widthMM } = col;
+    const narrow = widthMM < 2 ? 1 + 0.3 * Math.min(1, 2 - widthMM) : 1;
+    const spPx = (o.satinSpacing * narrow) / 2 / cell;
+    for (const P of paths) P.strokes = columnStrokes(P, g.nodes, c, ids_, dist_, gw, spPx);
+    const zig = underlay && widthMM >= 1.6, center = underlay && widthMM >= 1.2 && !zig;
+    const minPx = o.satinMinWidth / cell, maxPx = o.satinMaxStitch / cell, shortPx = (o.satinSpacing * 0.45) / cell;
+    // Needle point on one side of a stroke: pull compensation and minimum width.
+    const needle = (st, sideA) => {
+      const [a, b] = sideA ? [st.A, st.B] : [st.B, st.A];
+      const dx = a[0] - b[0], dy = a[1] - b[1], L = Math.hypot(dx, dy) || 1, ext = pcPx + Math.max(0, (minPx - L) / 2);
+      return [a[0] + (dx / L) * ext, a[1] + (dy / L) * ext];
+    };
+    let side = null, back1 = null, back2 = null;
+    // Needle holes per 0.25 mm cell: where strokes converge (the inside of
+    // a tight turn, a fan) a point steps in along its stroke to a free cell,
+    // or the stroke is left out, so holes never pile up in one spot.
+    const HC = 0.25 / cell, holes = new Map();
+    const hk = (q) => Math.floor(q[0] / HC) * 65536 + Math.floor(q[1] / HC);
+    const satinStroke = (st) => {
+      if (side === null) {
+        const pen = penPx(), a = needle(st, true), b = needle(st, false);
+        side = Math.hypot(a[0] - pen[0], a[1] - pen[1]) <= Math.hypot(b[0] - pen[0], b[1] - pen[1]);
+        const e = side ? a : b;
+        plan.moveTo(plan.mm(e), plan.mm(side ? b : a));
+        back1 = e; back2 = null;
+      }
+      let q = needle(st, !side);
+      // Short stitching: on the inside of a turn, a needle point that would
+      // land on the one before it (same side) stops short of the edge.
+      if (back2 && Math.hypot(q[0] - back2[0], q[1] - back2[1]) < shortPx) { const r = needle(st, side); q = [r[0] + (q[0] - r[0]) * 0.62, r[1] + (q[1] - r[1]) * 0.62]; }
+      if ((holes.get(hk(q)) ?? 0) >= 2) {
+        const r = needle(st, side), q0 = q;
+        q = null;
+        for (const f of [0.8, 0.6, 0.4]) { const t = [r[0] + (q0[0] - r[0]) * f, r[1] + (q0[1] - r[1]) * f]; if ((holes.get(hk(t)) ?? 0) < 2) { q = t; break; } }
+        if (!q) return;
+      }
+      side = !side;
+      holes.set(hk(q), (holes.get(hk(q)) ?? 0) + 1);
+      const f = back1, m = Math.max(1, Math.ceil(Math.hypot(q[0] - f[0], q[1] - f[1]) / maxPx));
+      plan.as("satin", () => { for (let i = 1; i < m; i++) plan.stitch(plan.mm([f[0] + ((q[0] - f[0]) * i) / m, f[1] + ((q[1] - f[1]) * i) / m])); plan.stitch(plan.mm(q)); });
+      back2 = back1; back1 = q;
+    };
+    const mid = (st) => [(st.A[0] + st.B[0]) / 2, (st.A[1] + st.B[1]) / 2];
+    const underlayOut = (S) => {
+      if (center) { const pts = []; let acc = Infinity, prev = null; for (const st of S) { const m = mid(st); if (prev) acc += Math.hypot(m[0] - prev[0], m[1] - prev[1]); prev = m; if (acc >= 2 / cell) { pts.push(m); acc = 0; } } if (prev && pts.at(-1) !== prev) pts.push(prev); sewRun(plan, pts, 2.0, false, "underlay"); return; }
+      // Zigzag every millimeter, 0.45 mm in from the edges.
+      let acc = Infinity, prev = null, k = 0;
+      const inset = 0.45 / cell;
+      plan.as("underlay", () => {
+        for (const st of S) {
+          const m = mid(st);
+          if (prev) acc += Math.hypot(m[0] - prev[0], m[1] - prev[1]);
+          prev = m;
+          if (acc < 1 / cell) continue;
+          acc = 0;
+          const [a, b] = k % 2 ? [st.A, st.B] : [st.B, st.A];
+          const dx = a[0] - b[0], dy = a[1] - b[1], L = Math.hypot(dx, dy) || 1, t = Math.min(inset, L * 0.3);
+          const q = plan.mm([a[0] - (dx / L) * t, a[1] - (dy / L) * t]);
+          if (k === 0) plan.moveTo(q, plan.mm(m)); else plan.stitch(q);
+          k++;
+        }
+      });
+    };
+    const done = new Set();
+    const visitNode = (n) => { if (n >= 0) for (const Q of g.nodes[n].paths) if (!done.has(Q)) sewPath(Q, n); };
+    const sewPath = (P, from) => {
+      done.add(P);
+      let S = P.strokes, a = P.a, z = P.z;
+      const real = S.filter((st) => st.A);
+      if (!real.length) { for (const st of S) if (st.pass !== undefined) visitNode(st.pass); visitNode(a); visitNode(z); return; }
+      const pen = penPx(), d0 = Math.hypot(mid(real[0])[0] - pen[0], mid(real[0])[1] - pen[1]), d1 = Math.hypot(mid(real.at(-1))[0] - pen[0], mid(real.at(-1))[1] - pen[1]);
+      if (from != null ? z === from && a !== from : d1 < d0) { S = S.slice().reverse(); [a, z] = [z, a]; }
+      visitNode(a);
+      const out = zig || center;
+      if (out) { underlayOut(S.filter((st) => st.A)); visitNode(z); S = S.slice().reverse(); }
+      side = null;
+      for (const st of S) {
+        if (st.pass !== undefined) { const before = done.size; visitNode(st.pass); if (done.size !== before) side = null; continue; }
+        satinStroke(st);
+      }
+      visitNode(out ? a : z);
+    };
+    for (;;) {
+      const left = paths.filter((P) => !done.has(P) && P.strokes.some((st) => st.A));
+      if (!left.length) break;
+      const pen = penPx();
+      let best = left[0], bd = Infinity;
+      for (const P of left) for (const st of [P.strokes.find((x) => x.A), P.strokes.findLast((x) => x.A)]) { const m = mid(st), d = Math.hypot(m[0] - pen[0], m[1] - pen[1]); if (d < bd) { bd = d; best = P; } }
+      sewPath(best, null);
+    }
   }
 
   function sewSatinShape(c, ids_, dist_, underlay) {
+    const col = columnPlan(c, ids_, dist_);
+    if (col) {
+      if (underlay && col.widthMM >= 2.5) edgeRun(c, ids_, dist_, Math.min(0.8, col.widthMM * 0.2), 2.0);
+      sewColumns(c, ids_, dist_, underlay, col);
+      return;
+    }
     // Satin underlay by width (Embrilliance/Wilcom practice): a center run
     // under narrow columns; edge runs (inset ~0.8 mm) plus zigzag under
     // wider ones. Both bind the stabilizer against the satin's pull and lift
     // its edges out of the fabric.
     if (underlay && c.widthMM >= 2.5) edgeRun(c, ids_, dist_, Math.min(0.8, c.widthMM * 0.2), 2.0);
-    else if (underlay && c.widthMM >= 1.2) sewRun(plan, skeletonPath(c, ids_, gw, penPx()), 2.0);
+    else if (underlay && c.widthMM >= 1.2) sewRun(plan, skeletonPath(c, ids_, gw, penPx()), 2.0, false, "underlay");
     const S = satinSections(c, ids_, dist_, gw, cell);
     const left = new Set(Array.from({ length: S.count }, (_, i) => i));
     const secBox = Array.from({ length: S.count }, () => ({ x0: Infinity, y0: Infinity, x1: -1, y1: -1 }));
@@ -1486,27 +1866,38 @@ export function digitize(image, options = {}) {
       if (xi < 0 || yi < 0 || xi >= S.bw || yi >= S.bh || S.map[yi * S.bw + xi] !== k) return false;
       return insetPx <= 0 || dist_[(yi + S.y0) * gw + xi + S.x0] >= insetPx;
     };
-    while (left.size) {
+    // Satin spacing is measured between needle points on the same side,
+    // so strokes are half that apart. Narrow columns look denser than they
+    // are, so their spacing opens up a little (up to +30% at 1 mm).
+    const narrow = c.widthMM < 2 ? 1 + 0.3 * Math.min(1, 2 - c.widthMM) : 1;
+    const sp = (o.satinSpacing * narrow) / 2 / cell;
+    const nearest = () => {
       const p = penPx();
       let k = -1, kd = Infinity;
       for (const s of left) { const b = secBox[s]; const d = Math.hypot(Math.max(b.x0 - p[0], 0, p[0] - b.x1), Math.max(b.y0 - p[1], 0, p[1] - b.y1)); if (d < kd) { kd = d; k = s; } }
       left.delete(k);
-      const across = S.angles[k];
-      // Satin spacing is measured between needle points on the same side,
-      // so strokes are half that apart. Narrow columns look denser than they
-      // are, so their spacing opens up a little (up to +30% at 1 mm).
-      const narrow = c.widthMM < 2 ? 1 + 0.3 * Math.min(1, 2 - c.widthMM) : 1;
-      const sp = (o.satinSpacing * narrow) / 2 / cell;
-      if (underlay && c.widthMM >= 1.6) {
-        const usc = scanRows(inSec(k, 0.45 / cell), secBox[k], across, 1 / cell);
-        sewChains(plan, chainRuns(usc.rows, penPx(), usc.toXY, 4 / cell), usc, "satin");
-      }
-      const sc = scanRows(inSec(k), secBox[k], across, sp);
+      return k;
+    };
+    const top = (k) => {
+      const sc = scanRows(inSec(k), secBox[k], S.angles[k], sp);
       extend(sc.rows);
       plan.laying = true;
       sewChains(plan, chainRuns(sc.rows, penPx(), sc.toXY, 3 * sp + 0.8 / cell), sc, "satin");
       plan.laying = false;
-    }
+    };
+    if (underlay && c.widthMM >= 1.6) {
+      // Zigzag underlay runs out section by section, and the satin comes
+      // back over it in reverse order, so each section starts where the last
+      // one ended (no travel back over finished satin).
+      const order = [];
+      while (left.size) {
+        const k = nearest();
+        order.push(k);
+        const usc = scanRows(inSec(k, 0.45 / cell), secBox[k], S.angles[k], 1 / cell);
+        sewChains(plan, chainRuns(usc.rows, penPx(), usc.toXY, 4 / cell), usc, "satin", "underlay");
+      }
+      for (const k of order.reverse()) top(k);
+    } else while (left.size) top(nearest());
   }
 
   // Center the design on (0, 0).
@@ -1534,6 +1925,9 @@ const round1 = (v) => Math.round(v * 10) / 10;
 function hasTransparency(img) { for (let i = 3; i < img.data.length; i += 4) if (img.data[i] < 128) return true; return false; }
 
 // Drops zero-length stitches and computes stats.
+// Internals, for tests.
+export const _internal = { skeletonGraph, columnPaths, columnStrokes, thin, components, distanceField, resample };
+
 export function finish(ops, colors) {
   // Short-stitch filter: stitches under 0.3 mm make too many holes and bunch
   // the fabric; drop them, except the last before a trim/jump/stop.
