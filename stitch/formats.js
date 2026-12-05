@@ -57,13 +57,10 @@ export function nearestThread(rgb, chart) {
   return { index: best + 1, name: chart[best][0], rgb: rgbOf(chart[best][1]) };
 }
 
-// PES/PEC thread assignment, the way PE-Design and pyembroidery do it:
-// one thread per distinct color (first use first), and a PEC chart number
-// per thread that no other thread shares. Readers that build the thread
-// list from the PEC color list (Embrilliance, PE-Design, pyembroidery when
-// the PES table is shorter than the color list) give each new PEC number
-// the next PES thread; two threads on one number, or one thread listed
-// twice, shifts every color after it onto the wrong shapes.
+// PES/PEC thread assignment: the distinct threads (first use first), and a
+// PEC chart number per thread that no other thread shares, so a repeated
+// thread keeps its number (one needle on a Brother multi-needle) and two
+// different threads never look alike to a reader that goes by the number.
 export function pesThreads(colors) {
   const key = (c) => c.hex.toLowerCase();
   const threads = [], threadOf = [], at = new Map();
@@ -289,11 +286,10 @@ export function writePEC(design, { label = "DESIGN" } = {}) {
   return b.out();
 }
 
-// PES version 6: real thread colors (exact RGB; Embrilliance: "use version
+// PES version 7: real thread colors (exact RGB; Embrilliance: "use version
 // 5 and later for real threads"; version 1 only holds Brother chart
 // numbers, so colors snap to the nearest Brother thread). Then the design
-// as PES blocks for PC software, the PEC section machines sew from, and
-// the RGB addendum. Layout as PE-Design and pyembroidery write it.
+// as PES blocks for PC software and the PEC section machines sew from.
 export function writePES(design, opts = {}) {
   const b = new Bytes();
   const str8 = (s) => { s = String(s ?? "").replace(/[^\x20-\x7e]/g, "").slice(0, 255); b.u8(s.length).str(s); };
@@ -303,30 +299,34 @@ export function writePES(design, opts = {}) {
   const colors = design.colors;
   if (colors.length > 255) throw new RangeError(`PES/PEC holds at most 255 color stops (this design has ${colors.length})`);
   const pt = pesThreads(colors);
-  b.str("#PES0060");
+  // Laid out as a professional PES v7 that Embrilliance reads correctly:
+  // one thread-table entry per color stop (repeats listed again), blocks
+  // naming their stop, the same PEC number for the same thread and
+  // different numbers for different threads, no trailing addendum.
+  b.str("#PES0070");
   const pecAt = b.length;
   b.i32le(0);
   // Header: name, page and grid settings, then the thread table.
-  b.u16le(1).str("02");
+  b.u16le(1).str("10");
   str8(String(opts.label ?? "DESIGN").slice(0, 32)); str8(""); str8(""); str8(""); str8("");
   for (const v of [0, 0, 100, 100, 0, 200, 200, 100, 100, 100, 7, 19, 1, 1, 0, 100, 1, 0]) b.u16le(v);
   b.u8(0);
   for (const v of [1, 0, 0, 1, 0, 0]) f32(v);
   b.u16le(0).u16le(0).u16le(0);
-  // One entry per distinct thread, in the order they are first sewn.
-  b.u16le(pt.threads.length);
-  pt.threads.forEach((c, i) => {
-    const t = { name: PEC_THREADS[pt.pecOf[i] - 1][0] };
-    str8(String(i + 1));
-    b.u8(c.rgb[0], c.rgb[1], c.rgb[2], 0).i32le(0xa); // 0xA: custom color
-    str8(`${c.hex.toUpperCase()} ~${t.name}`); str8("Threadmark"); str8("Custom");
+  // One entry per color stop, exact RGB.
+  b.u16le(colors.length);
+  colors.forEach((c, i) => {
+    const t = pt.threadOf[i];
+    str8(String(t + 1));
+    b.u8(c.rgb[0], c.rgb[1], c.rgb[2], 0).i32le(1);
+    str8(`${c.hex.toUpperCase()} ~${PEC_THREADS[pt.pecOf[t] - 1][0]}`); str8("Threadmark"); str8("");
   });
   // Blocks (0.1 mm, y down): stitch runs, and jumps as [from, to].
   const blocks = [];
   let x = 0, y = 0, cur = null;
   for (const [cmd, mx, my, stop] of design.ops) {
     if (cmd === CMD.COLOR || cmd === CMD.TRIM || cmd === CMD.END) { if (cmd !== CMD.TRIM || (cur && cur.flag === 0)) cur = null; continue; }
-    const ci = pt.threadOf[stop] ?? 0; // blocks name the thread, not the stop
+    const ci = Math.max(0, Math.min(colors.length - 1, stop ?? 0)); // blocks name their stop
     const nx = Math.round(mx * 10), ny = Math.round(my * 10);
     if (cmd === CMD.STITCH) {
       if (!cur || cur.flag !== 0 || cur.color !== ci) { cur = { flag: 0, color: ci, pts: [] }; blocks.push(cur); }
@@ -365,13 +365,6 @@ export function writePES(design, opts = {}) {
   const at = b.length;
   b.set(pecAt, at, at >> 8, at >> 16, at >> 24);
   for (const v of writePEC(design, opts)) b.u8(v);
-  // Addendum: the PEC color list again, then each thread's RGB.
-  const idx = [Math.max(0, colors.length - 1), ...pt.pec];
-  for (const v of idx.slice(0, 128)) b.u8(v);
-  b.pad(Math.max(0, 128 - idx.length), 0x20);
-  for (let i = 0; i < colors.length; i++) b.pad(0x90, 0);
-  for (const c of colors) b.u8(c.rgb[2], c.rgb[1], c.rgb[0]);
-  b.u16le(0);
   return b.out();
 }
 

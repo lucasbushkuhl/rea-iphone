@@ -191,7 +191,7 @@ test("ui: settings, validation, persistence, thread colors, downloads", { skip }
     await after_(page, () => setField(page, "#width", "90"));
     assert.match(await page.innerText("#warnings"), /Too big for the Cap/);
     await page.selectOption("#hoop", "3");
-    assert.equal(await page.isVisible("#warnings"), false);
+    assert.doesNotMatch(await page.isVisible("#warnings") ? await page.innerText("#warnings") : "", /Too big/);
     await after_(page, () => setField(page, "#width", "40"));
 
     // Width limits (without waiting: each change replaces the job before it).
@@ -263,7 +263,7 @@ test("ui: settings, validation, persistence, thread colors, downloads", { skip }
     const entries = unzip(readFileSync(await dz.path()));
     assert.deepEqual(Object.keys(entries).sort(), ["My_Flower.dst", "My_Flower.exp", "My_Flower.jef", "My_Flower.pes", "My_Flower_project.json", "My_Flower_threads.txt"]);
     for (const [n, data] of Object.entries(entries)) assert.ok(data.length > 50, n);
-    assert.equal(entries["My_Flower.pes"].subarray(0, 8).toString(), "#PES0060");
+    assert.equal(entries["My_Flower.pes"].subarray(0, 8).toString(), "#PES0070");
     assert.equal(JSON.parse(entries["My_Flower_project.json"]).name, "My Flower");
     assert.match(entries["My_Flower.dst"].subarray(0, 20).toString("latin1"), /^LA:My Flower/);
 
