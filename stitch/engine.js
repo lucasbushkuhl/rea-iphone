@@ -64,7 +64,7 @@ export const DEFAULTS = Object.freeze({
   knockdown: false,        // pile fabrics: a light lattice under the whole design, 2 mm past its edge
   knockdownColor: null,    // [r,g,b] thread for the knockdown (usually the fabric color)
   patch: false,            // patch: placement line first, satin border last
-  patchMargin: 2.5,        // mm from the design to the border's inner edge
+  patchMargin: 4,          // mm from the design to the border's inner edge (Embrilliance: whitespace about the edge width)
   applique: false,         // large flat areas become fabric: placement, tack-down, satin cover
   appliqueMinArea: 600,    // mm²: fills at least this big become applique
   appliqueCover: 3,        // mm satin cover over the fabric's raw edge
@@ -72,7 +72,7 @@ export const DEFAULTS = Object.freeze({
   stippleSpacing: 3,       // mm between meander lines
   stippleMargin: 10,       // mm the stipple area extends past the design
   stippleGap: 2,           // mm clear gap between the design and the stipple
-  patchBorder: 3.8,        // mm border width (professional patches: ~3.8 mm satin)
+  patchBorder: 4.2,        // mm border width (Embrilliance: the standard patch edge is 4.2 mm, 3/16")
   cutLine: false,          // patch: a 2 mm run outside the border, sewn last, to cut along
 });
 

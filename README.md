@@ -183,7 +183,7 @@ fit the chosen sewing field:
 
 **Patches** are built like the professional twill patches: a guide line (the
 machine stops so you can lay the twill), a 2.5 mm zigzag tack-down, a
-3.8 mm satin border, then the artwork, and an optional cutting line.
+4.2 mm satin border (the standard patch edge), then the artwork, and an optional cutting line.
 
 | Format | Machines | Notes |
 | --- | --- | --- |
