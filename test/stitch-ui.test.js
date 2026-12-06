@@ -261,7 +261,7 @@ test("ui: settings, validation, persistence, thread colors, downloads", { skip }
     const [dz] = await Promise.all([page.waitForEvent("download"), page.click("#dlAll")]);
     assert.equal(dz.suggestedFilename(), "My_Flower_embroidery.zip");
     const entries = unzip(readFileSync(await dz.path()));
-    assert.deepEqual(Object.keys(entries).sort(), ["My_Flower.dst", "My_Flower.exp", "My_Flower.jef", "My_Flower.pes", "My_Flower_project.json", "My_Flower_threads.txt"]);
+    assert.deepEqual(Object.keys(entries).sort(), ["My_Flower.dst", "My_Flower.exp", "My_Flower.jef", "My_Flower.pes", "My_Flower_project.json", "My_Flower_stitchartist.svg", "My_Flower_threads.txt"]);
     for (const [n, data] of Object.entries(entries)) assert.ok(data.length > 50, n);
     assert.equal(entries["My_Flower.pes"].subarray(0, 8).toString(), "#PES0070");
     assert.equal(JSON.parse(entries["My_Flower_project.json"]).name, "My Flower");

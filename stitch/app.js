@@ -1,7 +1,7 @@
 // Threadmark UI: load an image, digitize it in a worker, preview stitches,
 // download machine files.
 import { DEFAULTS, CMD, FABRICS as MATERIALS, hex, splitForHoop } from "./engine.js";
-import { writeDST, writePES, writeJEF, writeEXP, writeCutSVG, zip, colorSheet, nearestThread, PEC_THREADS, JEF_THREADS } from "./formats.js";
+import { writeDST, writePES, writeJEF, writeEXP, writeCutSVG, writeVectorSVG, zip, colorSheet, nearestThread, PEC_THREADS, JEF_THREADS } from "./formats.js";
 import { SAMPLES } from "./samples.js";
 
 const $ = (id) => document.getElementById(id);
@@ -352,6 +352,7 @@ function files() {
     exp: { name: base + ".exp", data: writeEXP(d, { trimJumps: num("trimJumps") }) },
     txt: { name: base + "_threads.txt", data: colorSheet(d, label, MATERIALS[$("material").value]) },
     ...(writeCutSVG(d) ? { svg: { name: base + "_applique_cut.svg", data: writeCutSVG(d) } } : {}),
+    ...(d.vectors?.length ? { vec: { name: base + "_stitchartist.svg", data: writeVectorSVG(d, { name: label }) } } : {}),
     ...splitFiles(d, label, base),
     json: { name: base + "_project.json", data: new TextEncoder().encode(JSON.stringify({ app: "Threadmark", name: label, created: new Date().toISOString(), settings: options(), threads: d.colors.map((c) => ({ hex: c.hex, kind: c.kind, stitches: c.stitches })), stats: d.stats }, null, 2)) },
   };
@@ -383,7 +384,7 @@ function save(name, data, type = "application/octet-stream") {
   setTimeout(() => URL.revokeObjectURL(url), 4000);
 }
 $("dlAll").onclick = () => { if (!state.design) return; const f = files(); save((state.name || "design").replace(/\s+/g, "_") + "_embroidery.zip", zip(Object.values(f)), "application/zip"); };
-for (const b of document.querySelectorAll("[data-fmt]")) b.onclick = () => { if (!state.design) return; const f = files()[b.dataset.fmt]; save(f.name, f.data); };
+for (const b of document.querySelectorAll("[data-fmt]")) b.onclick = () => { if (!state.design) return; const f = files()[b.dataset.fmt]; if (f) save(f.name, f.data, b.dataset.fmt === "vec" ? "image/svg+xml" : undefined); };
 
 // ---------- preview ----------
 const cv = $("cv"), g = cv.getContext("2d");

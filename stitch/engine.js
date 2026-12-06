@@ -2660,6 +2660,7 @@ export function digitize(image, options = {}) {
   };
   const center = [gw / 2, gh / 2];
   let done = 0;
+  const sewOrder = []; // shape ids in sewing order (for the vector export)
   while (done < N) {
     if (!avail.size) {
       // A layering cycle (rare): release the shape with the fewest waits.
@@ -2690,6 +2691,7 @@ export function digitize(image, options = {}) {
     }
     avail.delete(next);
     comps[next].stop = stops.length - 1;
+    sewOrder.push(next);
     // Soft neighbors still to come go on top of this shape.
     for (const r of soft[next]) if (!sewn[r]) { above[next].push(r); below[r].push(next); }
     sewShape(comps[next]);
@@ -3122,6 +3124,19 @@ export function digitize(image, options = {}) {
   design.stats.branches = plan.branches ?? 0;
   design.source = { crop, widthMM, heightMM, offsetX: -cx, offsetY: -cy };
   if (appliques.length) design.applique = appliques.map((a) => ({ hex: hex(labToRgb(...paletteLab[a.c.label])), path: a.line.map(([x, y]) => [round1(x * cell - cx), round1(y * cell - cy)]) }));
+  // Vector outlines in sewing order, for digitizing software (StitchArtist,
+  // etc.): fills carry their underlap under the shapes on top (no gaps, no
+  // stacked artwork), each shape tagged with its thread stop and stitch.
+  if (o.vectors !== false) design.vectors = sewOrder.map((id) => {
+    const c = comps[id];
+    let path;
+    if (c.type === "fill" && !c.applique) {
+      const M = fillMask(c);
+      path = maskPath((x, y) => M.m[(y - M.y0) * M.bw + (x - M.x0)] === 1, M.x0, M.y0, M.x0 + M.bw - 1, M.y0 + M.bh - 1, cell, -cx, -cy);
+    } else path = maskPath((x, y) => ids[y * gw + x] === id, c.x0, c.y0, c.x1, c.y1, cell, -cx, -cy);
+    const a = fillAngle?.[id];
+    return { stop: c.stop, hex: design.colors[c.stop]?.hex ?? "#000000", type: c.applique ? "applique" : c.type, widthMM: Math.round(c.widthMM * 10) / 10, angle: c.type === "fill" && Number.isFinite(a) ? Math.round((((-a * 180) / Math.PI) % 180 + 180) % 180) : null, style: usedStyle[id] ?? null, path };
+  }).filter((v) => v.path);
   design.timeMs = Date.now() - t0;
   // Benchmark/debug: the working grid and shapes, so a checker can verify
   // where every stitch lands (ops then carry [.., shapeId, mode]).
@@ -3202,4 +3217,107 @@ export function threadLayers(ops, minX, minY, maxX, maxY) {
   let max = 0, over = 0;
   for (const v of grid) { if (v > max) max = v; if (v >= 6) over++; }
   return { maxLayers: Math.round(max * 10) / 10, overDenseMM2: over * C * C };
+}
+
+// ---------- Vector outlines (SVG for StitchArtist and other digitizers) ----------
+// Every boundary loop of a mask (outer edges and holes), traced along pixel
+// edges: x, y in grid corners. `inside(x, y)` for x0..x1, y0..y1.
+export function traceLoops(inside, x0, y0, x1, y1) {
+  const W = x1 - x0 + 3, key = (x, y) => (y - y0 + 1) * W + (x - x0 + 1);
+  const out = new Map(); // start vertex -> [end vertex keys]
+  const at = (x, y) => x >= x0 && y >= y0 && x <= x1 && y <= y1 && inside(x, y);
+  const add = (ax, ay, bx, by) => { const k = key(ax, ay); const v = [bx, by]; const l = out.get(k); if (l) l.push(v); else out.set(k, [v]); };
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+    if (!at(x, y)) continue;
+    // Inside on the right of each edge (clockwise on screen, y down).
+    if (!at(x, y - 1)) add(x, y, x + 1, y);
+    if (!at(x + 1, y)) add(x + 1, y, x + 1, y + 1);
+    if (!at(x, y + 1)) add(x + 1, y + 1, x, y + 1);
+    if (!at(x - 1, y)) add(x, y + 1, x, y);
+  }
+  const loops = [];
+  for (const [k0, list] of out) {
+    while (list.length) {
+      const sx = (k0 % W) + x0 - 1, sy = Math.floor(k0 / W) + y0 - 1;
+      const loop = [[sx, sy]];
+      let px = sx, py = sy, dx = 0, dy = 0, guard = 0;
+      for (;;) {
+        const l = out.get(key(px, py));
+        if (!l || !l.length) break;
+        // Where two edges leave one corner (pixels touching diagonally),
+        // turn right: diagonal neighbors stay separate shapes.
+        let j = 0;
+        if (l.length > 1) { let best = -Infinity; l.forEach(([nx, ny], i) => { const ex = nx - px, ey = ny - py; const turn = dx * ey - dy * ex; if (turn > best) { best = turn; j = i; } }); }
+        const [nx, ny] = l.splice(j, 1)[0];
+        dx = nx - px; dy = ny - py; px = nx; py = ny;
+        if (px === sx && py === sy) break;
+        loop.push([px, py]);
+        if (++guard > 4e6) break;
+      }
+      if (loop.length >= 4) loops.push(loop);
+    }
+  }
+  return loops;
+}
+
+// Signed area (positive = clockwise on screen).
+function loopArea(L) { let a = 0; for (let i = 0; i < L.length; i++) { const [x1, y1] = L[i], [x2, y2] = L[(i + 1) % L.length]; a += x1 * y2 - x2 * y1; } return a / 2; }
+
+// Douglas-Peucker on a closed loop.
+function simplifyLoop(L, eps) {
+  if (L.length < 5) return L;
+  // Split at the two points farthest apart so the loop has fixed ends.
+  let a = 0, b = 0, bd = -1;
+  for (let i = 0; i < L.length; i++) { const d = (L[i][0] - L[0][0]) ** 2 + (L[i][1] - L[0][1]) ** 2; if (d > bd) { bd = d; b = i; } }
+  const rdp = (pts) => {
+    if (pts.length < 3) return pts;
+    const [ax, ay] = pts[0], [bx, by] = pts[pts.length - 1], len = Math.hypot(bx - ax, by - ay) || 1;
+    let k = -1, kd = 0;
+    for (let i = 1; i < pts.length - 1; i++) { const d = Math.abs((bx - ax) * (ay - pts[i][1]) - (ax - pts[i][0]) * (by - ay)) / len; if (d > kd) { kd = d; k = i; } }
+    if (kd <= eps) return [pts[0], pts[pts.length - 1]];
+    return [...rdp(pts.slice(0, k + 1)).slice(0, -1), ...rdp(pts.slice(k))];
+  };
+  const p1 = rdp(L.slice(a, b + 1)), p2 = rdp([...L.slice(b), L[0]]);
+  return [...p1.slice(0, -1), ...p2.slice(0, -1)];
+}
+
+// A loop as smooth curves: corner points (turning more than ~55 degrees)
+// stay sharp, everything between is a Catmull-Rom curve (cubic Beziers), so a
+// digitizer gets few, clean curve nodes instead of hundreds of line nodes.
+function loopToPath(P, fmt) {
+  const n = P.length;
+  if (n < 3) return "";
+  const corner = P.map((p, i) => {
+    const a = P[(i - 1 + n) % n], c = P[(i + 1) % n];
+    const ux = p[0] - a[0], uy = p[1] - a[1], vx = c[0] - p[0], vy = c[1] - p[1];
+    const cos = (ux * vx + uy * vy) / ((Math.hypot(ux, uy) * Math.hypot(vx, vy)) || 1);
+    return cos < 0.57;
+  });
+  let d = `M${fmt(P[0])}`;
+  for (let i = 0; i < n; i++) {
+    const p0 = P[(i - 1 + n) % n], p1 = P[i], p2 = P[(i + 1) % n], p3 = P[(i + 2) % n];
+    const t1 = corner[i] ? p1 : p0, t2 = corner[(i + 1) % n] ? p2 : p3;
+    // Handles no longer than a third of this segment: a long neighbor
+    // (the side of a rectangle) can't make the curve overshoot or curl.
+    const seg = Math.hypot(p2[0] - p1[0], p2[1] - p1[1]), cap = (v) => { const L = Math.hypot(v[0], v[1]); return L > seg / 3 && L > 0 ? [(v[0] * seg) / 3 / L, (v[1] * seg) / 3 / L] : v; };
+    const h1 = cap([(p2[0] - t1[0]) / 6, (p2[1] - t1[1]) / 6]), h2 = cap([(t2[0] - p1[0]) / 6, (t2[1] - p1[1]) / 6]);
+    const c1 = [p1[0] + h1[0], p1[1] + h1[1]], c2 = [p2[0] - h2[0], p2[1] - h2[1]];
+    d += corner[i] && corner[(i + 1) % n] ? ` L${fmt(p2)}` : ` C${fmt(c1)} ${fmt(c2)} ${fmt(p2)}`;
+  }
+  return d + " Z";
+}
+
+// The outlines of a mask as one SVG path (even-odd: holes cut out), in mm.
+export function maskPath(inside, x0, y0, x1, y1, cell, ox, oy, minAreaPx = 4) {
+  const loops = traceLoops(inside, x0, y0, x1, y1).filter((L) => Math.abs(loopArea(L)) >= minAreaPx);
+  const eps = Math.max(0.8, 0.15 / cell); // thread cannot hold detail finer than ~0.2 mm
+  const fmt = ([x, y]) => `${(x * cell + ox).toFixed(2)} ${(y * cell + oy).toFixed(2)}`;
+  return loops.map((L) => {
+    // Edge midpoints first: the staircase becomes a diagonal.
+    const M = L.map((p, i) => { const q = L[(i + 1) % L.length]; return [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2]; });
+    // Light smoothing (pixel noise off curves; corners move < 0.1 mm), then
+    // the fewest points that stay within tolerance.
+    const n = M.length, S = n < 12 ? M : M.map((_, i) => { let sx = 0, sy = 0; for (let k = -2; k <= 2; k++) { const q = M[(i + k + n) % n]; sx += q[0]; sy += q[1]; } return [sx / 5, sy / 5]; });
+    return loopToPath(simplifyLoop(S, eps), fmt);
+  }).filter(Boolean).join(" ");
 }

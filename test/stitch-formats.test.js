@@ -517,3 +517,23 @@ test("PES: repeated threads and look-alike colors keep every color on its own sh
   // The end marker is FF 00, so the stitches stop where they should.
   decodePES(buf, { colorsExpected: 6 });
 });
+
+test("SVG for StitchArtist: one closed shape per object, in sewing order, grouped by stop", async () => {
+  const { digitize } = await import("../stitch/engine.js");
+  const { writeVectorSVG } = await import("../stitch/formats.js");
+  const w = 120, h = 80, data = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const o = (y * w + x) * 4, inA = x > 10 && x < 70 && y > 10 && y < 70, inB = (x - 85) ** 2 + (y - 40) ** 2 < 400;
+    const c = inB ? [200, 30, 30] : inA ? [20, 40, 160] : [255, 255, 255];
+    data.set([...c, 255], o);
+  }
+  const d = digitize({ width: w, height: h, data }, { widthMM: 60 });
+  assert.ok(d.vectors.length >= 2);
+  for (let i = 1; i < d.vectors.length; i++) assert.ok(d.vectors[i].stop >= d.vectors[i - 1].stop, "vectors follow the sewing order");
+  for (const v of d.vectors) assert.match(v.path, /^M[^M]*Z/);
+  const s = new TextDecoder().decode(writeVectorSVG(d, { name: "t" }));
+  assert.match(s, /^<\?xml/);
+  assert.equal((s.match(/<g id="stop-/g) || []).length, new Set(d.vectors.map((v) => v.stop)).size);
+  assert.equal((s.match(/<path /g) || []).length, d.vectors.length);
+  assert.match(s, /width="[\d.]+mm"/);
+});

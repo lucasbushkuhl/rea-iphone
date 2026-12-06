@@ -431,3 +431,42 @@ export function writeCutSVG(design) {
   const paths = parts.map((p) => `<path d="M${p.path.map(([x, y]) => `${(x - x0 + pad).toFixed(2)} ${(y - y0 + pad).toFixed(2)}`).join(" L")} Z" fill="none" stroke="${p.hex}" stroke-width="0.3"/>`).join("\n");
   return new TextEncoder().encode(`<svg xmlns="http://www.w3.org/2000/svg" width="${W.toFixed(2)}mm" height="${H.toFixed(2)}mm" viewBox="0 0 ${W.toFixed(2)} ${H.toFixed(2)}">\n${paths}\n</svg>\n`);
 }
+
+// ---------- SVG for digitizing software (StitchArtist and others) ----------
+// The design's shapes as clean vector outlines, in sewing order and grouped
+// by thread stop, with stitch notes on each shape. Lower shapes already run
+// about a millimeter under the shapes on top, so nothing gaps or piles up,
+// and the outlines are smooth curves with few nodes: import, set the stitch
+// type and angle shown, and sew.
+export function writeVectorSVG(design, { name = "design" } = {}) {
+  const V = design.vectors ?? [];
+  if (!V.length) return null;
+  const b = design.bounds, pad = 3;
+  const x0 = b.minX - pad, y0 = b.minY - pad, W = b.maxX - b.minX + 2 * pad, H = b.maxY - b.minY + 2 * pad;
+  const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  const what = (v) => v.type === "fill" ? `Fill${v.angle != null ? ` at ${v.angle} degrees` : ""}${v.style && v.style !== "tatami" ? ` (${v.style} rows)` : ""}` : v.type === "satin" ? `Satin, about ${v.widthMM} mm wide` : v.type === "applique" ? "Applique" : "Run (line art)";
+  const groups = [];
+  let cur = null;
+  V.forEach((v, i) => {
+    const hex = design.colors[v.stop]?.hex ?? v.hex;
+    if (!cur || cur.stop !== v.stop) { cur = { stop: v.stop, hex, items: [] }; groups.push(cur); }
+    cur.items.push({ ...v, hex, n: i + 1 });
+  });
+  const body = groups.map((g) => {
+    const c = design.colors[g.stop] ?? {};
+    const label = `Stop ${g.stop + 1} - ${g.hex.toUpperCase()}${c.kind && c.kind !== "design" ? ` (${c.kind})` : ""}`;
+    const items = g.items.map((v) => `    <path id="s${String(v.n).padStart(3, "0")}-${v.type}" d="${v.path}" fill="${v.hex}" fill-rule="evenodd" stroke="none"><title>${esc(`${v.n}. ${what(v)}`)}</title></path>`).join("\n");
+    return `  <g id="stop-${String(g.stop + 1).padStart(2, "0")}" fill="${g.hex}">\n    <title>${esc(label)}</title>\n${items}\n  </g>`;
+  }).join("\n");
+  const svg = `<?xml version="1.0" encoding="UTF-8"?>
+<!-- ${esc(name)}: vector outlines from Threadmark, in sewing order, one group per thread stop.
+     Shapes are flattened with about 1 mm of underlap under the shapes on top (no gaps, no stacking).
+     In StitchArtist (Level 2+): Vector import, keep the object order, then set each object's stitch
+     type from its title (fill angle in degrees, counterclockwise from horizontal; satin width). -->
+<svg xmlns="http://www.w3.org/2000/svg" width="${W.toFixed(2)}mm" height="${H.toFixed(2)}mm" viewBox="${x0.toFixed(2)} ${y0.toFixed(2)} ${W.toFixed(2)} ${H.toFixed(2)}">
+  <title>${esc(name)}</title>
+${body}
+</svg>
+`;
+  return new TextEncoder().encode(svg);
+}
