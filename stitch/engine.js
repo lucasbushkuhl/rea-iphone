@@ -74,6 +74,7 @@ export const DEFAULTS = Object.freeze({
   stippleGap: 2,           // mm clear gap between the design and the stipple
   patchBorder: 4.2,        // mm border width (Embrilliance: the standard patch edge is 4.2 mm, 3/16")
   cutLine: false,          // patch: a 2 mm run outside the border, sewn last, to cut along
+  typeByColor: null,       // [[r, g, b, "run" | "satin" | "fill"], ...]: force the stitch type of shapes in (nearest to) these colors
 });
 
 // Settings per material. Sources: three professional Wilcom files measured
@@ -2178,6 +2179,18 @@ export function digitize(image, options = {}) {
   // Neighboring letters of one thread (a word) share one stitch type, so a
   // word isn't half running stitch and half satin.
   unifyWords(comps, cell, o);
+  // Stitch types set by the user per thread color: [[r, g, b, "run" | "satin" | "fill", satinSpacingMM?], ...].
+  // Each palette color takes the type (and, for satin, the exact needle spacing) of the nearest listed color.
+  if (Array.isArray(o.typeByColor) && o.typeByColor.length) {
+    const want = o.typeByColor.map(([r, g, b, t]) => [rgbToLab(r, g, b), t]);
+    const want2 = o.typeByColor.map((e, k) => [want[k][0], e[3], e[4]]);
+    const ofLabel = paletteLab.map((lab) => { let be = null, bd = Infinity; for (const e of want2) { const d = dE(lab, e[0]); if (d < bd) { bd = d; be = e; } } return be; });
+    for (const c of comps) {
+      const [, t, sp] = ofLabel[c.label] ?? [];
+      if (t === "run" || t === "satin" || t === "fill") c.type = t;
+      if (Number.isFinite(sp) && sp >= 0.2) c.satinSpacing = sp;
+    }
+  }
   const N = comps.length;
 
   // 6. Shading: pixels whose color lies between two threads become a blend
@@ -2922,7 +2935,7 @@ export function digitize(image, options = {}) {
   function sewColumns(c, ids_, dist_, underlay, col) {
     const { g, paths, widthMM } = col;
     const narrow = widthMM < 2 ? 1 + 0.3 * Math.min(1, 2 - widthMM) : 1;
-    const spPx = (o.satinSpacing * narrow) / 2 / cell;
+    const spPx = (c.satinSpacing ?? o.satinSpacing * narrow) / 2 / cell;
     for (const P of paths) P.strokes = columnStrokes(P, g.nodes, c, ids_, dist_, gw, spPx);
     // Underlay by width (professional small-text practice: a center run only
     // under narrow columns, since zigzag or edge runs poke out at their
@@ -3020,7 +3033,7 @@ export function digitize(image, options = {}) {
   // so such a shape is sewn as angled satin sections instead.
   function folds(paths, c, ids_, dist_, col) {
     const narrow = col.widthMM < 2 ? 1 + 0.3 * Math.min(1, 2 - col.widthMM) : 1;
-    const spPx = (o.satinSpacing * narrow) / 2 / cell;
+    const spPx = (c.satinSpacing ?? o.satinSpacing * narrow) / 2 / cell;
     const cross = (p, q) => {
       const d = (a, b, c2) => (b[0] - a[0]) * (c2[1] - a[1]) - (b[1] - a[1]) * (c2[0] - a[0]);
       const d1 = d(p.A, p.B, q.A), d2 = d(p.A, p.B, q.B), d3 = d(q.A, q.B, p.A), d4 = d(q.A, q.B, p.B);
@@ -3073,7 +3086,7 @@ export function digitize(image, options = {}) {
     // so strokes are half that apart. Narrow columns look denser than they
     // are, so their spacing opens up a little (up to +30% at 1 mm).
     const narrow = c.widthMM < 2 ? 1 + 0.3 * Math.min(1, 2 - c.widthMM) : 1;
-    const sp = (o.satinSpacing * narrow) / 2 / cell;
+    const sp = (c.satinSpacing ?? o.satinSpacing * narrow) / 2 / cell;
     plan.holes = new Map();
     const top = (k) => {
       const sc = scanRows(inSec(k), secBox[k], S.angles[k], sp);

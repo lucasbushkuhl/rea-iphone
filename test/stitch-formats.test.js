@@ -537,3 +537,18 @@ test("SVG for StitchArtist: one closed shape per object, in sewing order, groupe
   assert.equal((s.match(/<path /g) || []).length, d.vectors.length);
   assert.match(s, /width="[\d.]+mm"/);
 });
+
+test("typeByColor forces the stitch type of shapes in a color", async () => {
+  const { digitize } = await import("../stitch/engine.js");
+  const w = 160, h = 60, data = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const red = x > 10 && x < 70 && y > 10 && y < 50, blue = x > 90 && x < 150 && y > 10 && y < 50;
+    data.set([...(red ? [255, 0, 0] : blue ? [0, 0, 255] : [255, 255, 255]), 255], (y * w + x) * 4);
+  }
+  const img = { width: w, height: h, data };
+  const plain = digitize(img, { widthMM: 60 });
+  assert.ok(plain.vectors.every((v) => v.type === "fill"));
+  const forced = digitize(img, { widthMM: 60, typeByColor: [[255, 0, 0, "satin"], [0, 0, 255, "fill"]] });
+  const byHex = Object.fromEntries(forced.vectors.map((v) => [v.hex, v.type]));
+  assert.deepEqual(Object.values(byHex).sort(), ["fill", "satin"]);
+});
