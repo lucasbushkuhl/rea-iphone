@@ -376,12 +376,29 @@ function splitFiles(d, label, base) {
   out.split = { name: base + "_hooping_instructions.txt", data: new TextEncoder().encode(lines.join("\r\n") + "\r\n") };
   return out;
 }
-function save(name, data, type = "application/octet-stream") {
+// Inside a claude.ai artifact the page can't download directly: files go
+// through the viewer's downloads capability, which takes only some file
+// types, so machine files (PES, DST, ...) are handed over in a ZIP there.
+const ALLOWED = new Set("gif png jpg jpeg webp txt json md csv html svg pdf zip".split(" "));
+const downloadsNS = (async () => { try { return (await globalThis.claude?.use?.("downloads")) ?? null; } catch { return null; } })();
+function anchorSave(name, data, type) {
   const url = URL.createObjectURL(new Blob([data], { type }));
   const a = document.createElement("a");
   a.href = url; a.download = name;
   document.body.append(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+async function save(name, data, type = "application/octet-stream") {
+  const dl = await Promise.race([downloadsNS, new Promise((r) => setTimeout(() => r(null), 300))]);
+  if (!dl) return anchorSave(name, data, type);
+  const ext = name.split(".").pop().toLowerCase();
+  const file = ALLOWED.has(ext) ? { filename: name, data } : { filename: name + ".zip", data: zip([{ name, data }]) };
+  try { await dl.save({ filename: file.filename, data: new Blob([file.data]) }); }
+  catch (e) {
+    if (e?.code === "declined" || e?.code === "rate_limited") return;
+    if (e?.code === "host_unavailable") { alert("This app can't save files. Open the page in a browser or on a computer to download."); return; }
+    anchorSave(name, data, type);
+  }
 }
 $("dlAll").onclick = () => { if (!state.design) return; const f = files(); save((state.name || "design").replace(/\s+/g, "_") + "_embroidery.zip", zip(Object.values(f)), "application/zip"); };
 for (const b of document.querySelectorAll("[data-fmt]")) b.onclick = () => { if (!state.design) return; const f = files()[b.dataset.fmt]; if (f) save(f.name, f.data, b.dataset.fmt === "vec" ? "image/svg+xml" : undefined); };
