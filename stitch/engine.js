@@ -808,6 +808,7 @@ function thin(comp, ids, w) {
 function skeletonPath(comp, ids, w, start) {
   const { im, bw } = thin(comp, ids, w);
   const { x0, y0 } = comp;
+  pruneSpurs(im, bw, 2);
   const pts = [];
   for (let i = 0; i < im.length; i++) if (im[i]) pts.push(i);
   if (!pts.length) return [];
@@ -830,6 +831,108 @@ function skeletonPath(comp, ids, w, start) {
     if (!moved) { stack.pop(); if (stack.length) path.push(stack[stack.length - 1][0]); }
   }
   return path.slice(0, lastForward).map(toXY);
+}
+
+// Thinning leaves short side branches (spurs) where a line's edge was
+// uneven; sewn, they are little hooks off the line. Branches shorter than
+// maxLen from a line end to a junction are removed.
+function pruneSpurs(im, bw, maxLen) {
+  const OFF = [-bw - 1, -bw, -bw + 1, -1, 1, bw - 1, bw, bw + 1];
+  const deg = (i) => { let n = 0; for (const o of OFF) n += im[i + o]; return n; };
+  for (let pass = 0; pass < 2; pass++) {
+    let removed = false;
+    for (let i = bw; i < im.length - bw; i++) {
+      if (!im[i] || deg(i) !== 1) continue;
+      const branch = [i];
+      let prev = -1, cur = i, junction = false;
+      while (branch.length <= maxLen) {
+        let next = -1;
+        for (const o of OFF) { const j = cur + o; if (im[j] && j !== prev && !branch.includes(j)) { next = j; break; } }
+        if (next < 0) break;
+        if (deg(next) >= 3) { junction = true; break; }
+        prev = cur; cur = next; branch.push(cur);
+      }
+      if (junction && branch.length <= maxLen) { for (const j of branch) im[j] = 0; removed = true; }
+    }
+    if (!removed) break;
+  }
+}
+
+// A pixel skeleton is a staircase. Before stitching, each stretch of it is
+// smoothed (true corners kept as corners), simplified, and the stitches are
+// spaced evenly along it, with a needle drop at every corner.
+function cleanRunPath(path, cell) {
+  if (path.length < 3) return path;
+  // Only pixel skeletons (neighbor to neighbor) are cleaned; sparse paths
+  // (travel routes, drawn lines) are already what they should be.
+  let dense = 0;
+  for (let i = 1; i < path.length; i++) if (Math.hypot(path[i][0] - path[i - 1][0], path[i][1] - path[i - 1][1]) <= 1.5) dense++;
+  if (dense < 0.9 * (path.length - 1)) return path;
+  // Split where the path doubles back on itself (DFS retracing a branch).
+  const pieces = [];
+  let cur = [path[0]];
+  for (let i = 1; i < path.length; i++) {
+    cur.push(path[i]);
+    const a = path[i - 1], c = path[i + 1];
+    if (c && a[0] === c[0] && a[1] === c[1]) { pieces.push(cur); cur = [path[i]]; }
+  }
+  pieces.push(cur);
+  const k = Math.max(3, Math.round(0.5 / cell));
+  const out = [];
+  for (const P of pieces) {
+    const n = P.length;
+    let Q = P;
+    if (n >= 5) {
+      // Corners: a sharp turn between the points k behind and k ahead.
+      const corner = new Uint8Array(n); corner[0] = corner[n - 1] = 1;
+      const turn = new Float32Array(n);
+      for (let i = 1; i < n - 1; i++) {
+        const a = P[Math.max(0, i - k)], b = P[i], c = P[Math.min(n - 1, i + k)];
+        const v1 = [b[0] - a[0], b[1] - a[1]], v2 = [c[0] - b[0], c[1] - b[1]];
+        const L = Math.hypot(...v1) * Math.hypot(...v2);
+        turn[i] = L ? Math.acos(Math.max(-1, Math.min(1, (v1[0] * v2[0] + v1[1] * v2[1]) / L))) : 0;
+      }
+      let lastCorner = -Infinity;
+      for (let i = 1; i < n - 1; i++) {
+        if (turn[i] <= 0.75 || i - lastCorner <= k) continue;
+        let peak = true;
+        for (let j = Math.max(1, i - k); j <= Math.min(n - 2, i + k); j++) if (turn[j] > turn[i]) peak = false;
+        if (peak) { corner[i] = 1; lastCorner = i; }
+      }
+      // Smooth each stretch between corners, ends fixed.
+      Q = P.map((p) => [p[0], p[1]]);
+      for (let it = 0; it < 3; it++) {
+        const R = Q.map((p) => [p[0], p[1]]);
+        for (let i = 1; i < n - 1; i++) {
+          if (corner[i]) continue;
+          let sx = 0, sy = 0, m = 0;
+          sx = Q[i][0]; sy = Q[i][1]; m = 1;
+          for (const dir of [-1, 1]) for (let j = i + dir; Math.abs(j - i) <= 2 && j >= 0 && j < n; j += dir) { sx += Q[j][0]; sy += Q[j][1]; m++; if (corner[j]) break; }
+          R[i] = [sx / m, sy / m];
+        }
+        Q = R;
+      }
+      // Simplify (Douglas-Peucker), keeping corners.
+      const keep = new Uint8Array(n);
+      const eps = Math.max(0.35, 0.06 / cell);
+      const rdp = (s, e) => {
+        keep[s] = keep[e] = 1;
+        let bi = -1, bd = eps;
+        const [ax, ay] = Q[s], [bx, by] = Q[e], L = Math.hypot(bx - ax, by - ay);
+        for (let i = s + 1; i < e; i++) {
+          if (corner[i]) { bi = i; break; }
+          // A closed loop (ends together) splits at the point farthest from its start.
+          const d = L < 1e-6 ? Math.hypot(Q[i][0] - ax, Q[i][1] - ay) : Math.abs((bx - ax) * (ay - Q[i][1]) - (ax - Q[i][0]) * (by - ay)) / L;
+          if (d > bd) { bd = d; bi = i; }
+        }
+        if (bi > 0) { rdp(s, bi); rdp(bi, e); }
+      };
+      rdp(0, n - 1);
+      Q = Q.filter((_, i) => keep[i]);
+    }
+    for (const q of (out.length ? Q.slice(1) : Q)) out.push(q);
+  }
+  return out;
 }
 
 // ---------- column satin ----------
@@ -1753,29 +1856,37 @@ function sewRun(plan, path, stepMM, bean = false, tag = "run") {
   plan.as(tag, () => sewRun_(plan, path, stepMM, bean));
 }
 function sewRun_(plan, path, stepMM, bean) {
-  const cell = plan.cell, pts = path.map((p) => plan.mm(p));
+  const pts = cleanRunPath(path, plan.cell).map((p) => plan.mm(p));
+  if (pts.length < 2) return;
   plan.moveTo(pts[0], pts[1]);
-  let acc = 0;
-  for (let i = 1; i < pts.length; i++) {
-    const a = pts[i - 1], b = pts[i];
-    acc += Math.hypot(b[0] - a[0], b[1] - a[1]);
-    let corner = false;
-    if (i + 2 < pts.length) {
-      const c = pts[i + 2], v1 = [b[0] - a[0], b[1] - a[1]], v2 = [c[0] - b[0], c[1] - b[1]];
-      const cos = (v1[0] * v2[0] + v1[1] * v2[1]) / ((Math.hypot(...v1) * Math.hypot(...v2)) || 1);
-      corner = cos < 0.5 && acc > 0.4;
-    }
-    if (acc >= stepMM || corner || i === pts.length - 1) {
+  // Corners: vertices that turn more than 35 degrees get a needle drop;
+  // between them the stitches are spaced evenly (shorter on curves).
+  const isCorner = (i) => {
+    if (i === 0 || i === pts.length - 1) return true;
+    const a = pts[i - 1], b = pts[i], c = pts[i + 1], v1 = [b[0] - a[0], b[1] - a[1]], v2 = [c[0] - b[0], c[1] - b[1]];
+    const L = Math.hypot(...v1) * Math.hypot(...v2);
+    return !L || (v1[0] * v2[0] + v1[1] * v2[1]) / L < Math.cos((35 * Math.PI) / 180);
+  };
+  let piece = [pts[0]];
+  const flush = () => {
+    if (piece.length < 2) return;
+    const L = [0]; for (let i = 1; i < piece.length; i++) L.push(L[i - 1] + Math.hypot(piece[i][0] - piece[i - 1][0], piece[i][1] - piece[i - 1][1]));
+    const total = L[L.length - 1];
+    if (total < 1e-6) return;
+    const step = piece.length > 2 ? stepMM * 0.85 : stepMM;
+    const n = Math.max(1, Math.round(total / step));
+    let j = 1;
+    for (let k = 1; k <= n; k++) {
+      const d = (total * k) / n;
+      while (j < L.length - 1 && L[j] < d) j++;
+      const t = (d - L[j - 1]) / (L[j] - L[j - 1] || 1);
+      const p = [piece[j - 1][0] + (piece[j][0] - piece[j - 1][0]) * t, piece[j - 1][1] + (piece[j][1] - piece[j - 1][1]) * t];
       const from = plan.pen;
-      // Never a stitch longer than the step: subdivide long jumps in the path.
-      const segLen = from ? Math.hypot(b[0] - from[0], b[1] - from[1]) : 0;
-      if (segLen > stepMM * 1.5) { const k = Math.ceil(segLen / stepMM); for (let j = 1; j < k; j++) plan.stitch([from[0] + ((b[0] - from[0]) * j) / k, from[1] + ((b[1] - from[1]) * j) / k]); }
-      plan.stitch(b);
-      if (bean && from) { plan.stitch(from); plan.stitch(b); } // bean (triple) stitch: stands out on pile
-      acc = 0;
+      plan.stitch(p);
+      if (bean && from) { plan.stitch(from); plan.stitch(p); } // bean (triple) stitch: stands out on pile
     }
-  }
-  void cell;
+  };
+  for (let i = 1; i < pts.length; i++) { piece.push(pts[i]); if (isCorner(i)) { flush(); piece = [pts[i]]; } }
 }
 
 // ---------- shading, dilation, patch border ----------
